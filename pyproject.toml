@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mote_error"
-version = "0.1.1"
+version = "0.3.0"
 description = "MOTe error (Missing, Overlap, Trespass, and Excess) for Document Layout Analysis, and the Character Error Vector for page-level OCR"
 readme = "README.md"
 requires-python = ">=3.9"

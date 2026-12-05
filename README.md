@@ -18,9 +18,20 @@ Document Layout Analysis (DLA) is the process of parsing a page into meaningful 
 
 Document understanding pipelines generally have two stages. The first stage parses the page into individual visual elements or regions, effectively focusing on answering **where is the text?**. The second stage is the Optical Character Recognition, where the text is transcribed in to machine readable format, answering **what does the text say?**. When the output text quality is poor conventional metrics can struggle to identify the root cause. 
 
-The **mote_error** library provides two decomposable metrics one for each stage of the pipeline.  
+The **mote_error** library provides decomposable metrics for both the parsing and OCR stages of the pipeline.  
+
+A brief overview of the keys ideas is shown in the table below
+
+| Measure | Question | Unit | OCR? |
+|---|---|---|---|
+| MOTe | How well does the layout match the ground truth? | area | no |
+| CEV (SpACER, CDD) | Page level character errors score accounting for both parsing and OCR | anonymous character counts | measured |
+| CPE | MOTe for character errors, how many character errors does the layout cause, and of which kind? | identified characters | assumed perfect |
+| CER | How wrong is the final text, in order? | character sequence | measured |
 
 For a conceptual introduction to these metrics there is a blog post on the [MOTe error](https://the-3tc.github.io/blog/mote-error/), a blog post on the [CEV](https://the-3tc.github.io/blog/cev-score/), and two [tutorials](https://lightning.ai/the3tc/templates/cotescore-library-tutorial) available to run for free on a lightning ai studio (written for `cotescore`).
+
+
 
 ### Layout parsing — the MOTe error
 
@@ -62,25 +73,22 @@ That is all you need to compute MOTe and CEV scores on predictions you already h
 The library ships with a bundled limerick case study that you can use to try it out immediately.
 
 ```python
-from mote_error import mote, load_limerick_example, extract_ssu_boxes
-from mote_error.adapters import boxes_to_gt_ssu_map, boxes_to_pred_masks, compute_canvas
+from mote_error import mote, GroundTruth, Predictions, load_limerick_example
 
-# Load the bundled example: ground-truth dict, document image, and example predictions
-ground_truth, image, pred_boxes = load_limerick_example()
-
+# The bundled example: a character table, the page image, and example predicted boxes
+chars, image, pred_boxes = load_limerick_example()
 h, w = image.shape[:2]
-canvas_w, canvas_h = compute_canvas(w, h)
 
-# Build tagged SSU-level GT boxes and rasterize to a 2-D SSU id map
-gt_boxes = extract_ssu_boxes(ground_truth)
-gt_ssu_map = boxes_to_gt_ssu_map(gt_boxes, w, h, canvas_w, canvas_h)
-preds = boxes_to_pred_masks(pred_boxes, w, h, canvas_w, canvas_h)
+gt = GroundTruth.from_char_table(chars, image_size=(w, h))
+preds = Predictions.from_boxes(
+    [[b["x"], b["y"], b["width"], b["height"]] for b in pred_boxes], fmt="xywh"
+)
 
-# Compute the MOTe error; the result is a named tuple
-result = mote(gt_ssu_map, preds)
-print(f"MOTe={result.mote:.3f}  M={result.missing:.3f}  O={result.overlap:.3f}  "
-      f"T={result.trespass:.3f}  e={result.excess:.3f}")
+result = mote(gt, preds)
+print(result)        # MOTe=0.330  (Missing=0.087  Overlap=0.122  Trespass=0.122)  Excess=0.073
+result.plot(image)   # the pixel-state figure below
 ```
+
 ---
 
 ![MOTe pixel-state visualisation showing Covered, Missing, Overlap, Trespass and Excess regions](docs/example_mote_components.png)
@@ -91,76 +99,121 @@ print(f"MOTe={result.mote:.3f}  M={result.missing:.3f}  O={result.overlap:.3f}  
 
 See [`notebooks/limerick_analysis.py`](notebooks/limerick_analysis.py) for a full worked example comparing MOTe against F1 and mean IoU at different granularity levels.
 
-## Core Metrics — MOTe
+## Which metric?
 
-| Function | Description |
+The three metrics are separate, and which ones you can use depends on the ground truth you have:
+
+| Your ground truth | Layout | OCR pipeline |
+|---|---|---|
+| Regions only (the usual case) | `mote(gt, preds)` | `cev(gt_text, ocr, ocr_on_gt=...)`: `d_ocr` and `d_total` |
+| Character positions as well | `cpe(gt_chars, preds)` | `cev(gt_chars, ocr, preds=...)`: all four components |
+
+Each takes one page. Results have `.as_dict()`, so a dataset is `pd.DataFrame([mote(g, p).as_dict() for g, p in pages])`.
+
+## Bringing your own data
+
+Each format has a named converter. Nothing is auto-detected, because an `(N, 4)` array alone cannot say whether it is `xywh`, `xyxy` or `cxcywh`, or whether it is in pixels or normalised. If you pass a metric something unconverted, the error names the converter to use.
+
+| Your data | Converter |
 |---|---|
-| `mote(gt_ssu_map, preds)` | Returns a `MOTeResult` named tuple `(mote, missing, overlap, trespass, excess)` `[0, ∞)` |
-| `missing(gt_ssu_map, preds)` | Fraction of GT area no prediction covers `[0, 1]` |
-| `coverage(gt_ssu_map, preds)` | Fraction of GT area covered, `1 − missing` `[0, 1]` |
-| `overlap(gt_ssu_map, preds)` | Redundant prediction area within GT `[0, ∞)` |
-| `trespass(gt_ssu_map, preds)` | GT area covered by predictions assigned to a different SSU `[0, ∞)` |
-| `excess(gt_ssu_map, preds)` | Predicted area falling on background, over total background `[0, 1]` |
-| `mote_class(gt_ssu_map, ssu_to_class, preds)` | Per-class interaction matrices and per-GT-class Missing (`ClassMOTeResult`) |
-
-All functions are importable directly from `mote_error`:
+| Ultralytics / YOLO / DocLayout-YOLO `Results` | `Predictions.from_ultralytics(model.predict(img)[0])` |
+| YOLO label file (`save_txt=True`) | `Predictions.from_yolo_txt(path, image_size=(w, h), class_names=...)` |
+| COCO results list or dataset JSON | `Predictions.from_coco(coco, image_id=...)` / `GroundTruth.from_coco(coco, image_id=..., ssu_key=...)` |
+| HuggingFace object detection | `Predictions.from_hf_detection(result, id2label=model.config.id2label)` |
+| HuggingFace instance / panoptic segmentation | `Predictions.from_hf_instance_seg(result)` / `Predictions.from_hf_panoptic_seg(result)` |
+| Any box array | `Predictions.from_boxes(arr, fmt="xyxy")` / `GroundTruth.from_boxes(arr, fmt=..., image_size=..., ssu_ids=...)` |
+| Masks or polygons | `Predictions.from_masks(masks)`, `Predictions.from_polygons(polys)`, `GroundTruth.from_polygons(...)` |
+| An SSU id map | `GroundTruth.from_ssu_map(ssu_map)` |
+| A character table (the bundled datasets) | `GroundTruth.from_char_table(...)` for regions, `GroundTruthChars.from_char_table(...)` for characters |
+| Character positions as arrays | `GroundTruthChars.from_positions(chars, xs, ys, ssu_ids, image_size=(w, h))` |
 
 ```python
-from mote_error import mote, missing, coverage, overlap, trespass, excess, mote_class
+from ultralytics import YOLO
+from mote_error import mote, GroundTruth, Predictions
+
+model = YOLO("yolov8n.pt")   # or any layout model with the Ultralytics API
+gt = GroundTruth.from_coco("annotations.json", image_id=3, ssu_key="ssu_id")
+preds = Predictions.from_ultralytics(model.predict("page_3.png")[0])
+print(mote(gt, preds))
 ```
 
-`mote` accepts `weight_missing`, `weight_overlap` and `weight_trespass` to reweight the sum; equal weights are the default because each component measures the same spatial area. When ground truth is available as boxes, pass a `GTBoxes` and an `(M, 4)` array of predicted boxes to `mote` to use the analytic fast path, which never rasterises. A page with no SSUs has Missing, Overlap and Trespass of 0.
+**Ground truth needs SSU ids.** An SSU groups the regions whose text belongs together, such as a headline and its article. If your annotations have no SSU field, each region is treated as its own SSU and you get a warning. MOTe still works, but a prediction spanning two regions that belong together counts as Trespass. Pass `ssu_ids="per_region"` to make that choice explicit and silence the warning.
 
-The conventional instance-matching baselines MOTe is compared against in the paper — `iou`, `mean_iou` and `f1` — remain available from `mote_error.layout` if you want to reproduce those comparisons.
+Predictions made at a different resolution from the ground truth are rescaled automatically, as long as the converter knows their image size. The Ultralytics, YOLO, COCO and mask converters record it; for `from_boxes`, pass `image_size` when it differs from the ground truth.
 
-For an alternative visual overview of what the different elements of the MOTe error mean please see [`notebooks/metrics_exploration.py`](notebooks/metrics_exploration.py)
+## The MOTe error
 
-## Core Metrics — the CEV
+`mote(gt, preds)` returns a `MOTeResult`: read `.mote`, `.missing`, `.overlap`, `.trespass` and `.excess`, draw it with `.plot(image)`, or pass `per_class=True` for the class-level interaction matrices in `.per_class`. When both sides are boxes MOTe is computed exactly without rasterising; otherwise both are drawn onto a shared canvas whose longest side is `max_canvas` pixels (2000 by default). A page with no SSUs has Missing, Overlap and Trespass of 0.
 
-The CEV compares four bags of characters. Which ones you can build determines which components you get:
+For an alternative visual overview of what the different elements of the MOTe error mean please see [`notebooks/metrics_exploration.py`](notebooks/metrics_exploration.py).
 
-| Symbol | Key | What it is |
+## The Character Error Vector
+
+The CEV compares four bags of characters, so reading order never matters. Which bags you can build determines which components you get:
+
+| Symbol | Argument | What it is |
 |---|---|---|
 | $Q$ | `gt` | all ground-truth characters on the page |
-| $R$ | `parsing` | ground-truth characters falling inside **predicted** regions |
-| $S^*$ | `ocr` | OCR run on **ground-truth** regions |
-| $S$ | `total` | OCR run on **predicted** regions |
+| $S$ | `ocr` | OCR run on the **predicted** regions |
+| $S^*$ | `ocr_on_gt` | OCR run on the **ground-truth** regions (optional) |
+| $R$ | `gt` as `GroundTruthChars`, plus `preds` | ground-truth characters falling inside the predicted regions |
 
-From those come the four components — `d_pars` (parsing alone), `d_ocr` (OCR given perfect regions), `d_int` (their interaction), and `d_total` (the whole pipeline).
+From those come `d_total` (the whole pipeline), `d_ocr` (OCR given perfect regions), and, with character positions, `d_pars` (parsing alone) and `d_int` (their interaction).
 
-| Function | Description |
-|---|---|
-| `spacer(reference, prediction)` | Macro SpACER between two token Counters `[0, ∞)`: $(\hat{E} + D + I) / 2C$ with net deletions $D$ and insertions $I$ at page level |
-| `spacer_micro(ref_boxes, pred_boxes)` | Per-box SpACER: $D$ and $I$ accumulated per box, so a deletion in one box is not cancelled by an insertion in another |
-| `spacer_decomp(named_dict)` | Four-way SpACER decomposition (macro and micro) from page or per-box text |
-| `cdd_decomp(named_dict)` | Four-way CDD decomposition; any `(Counter, Counter) -> float` metric can be substituted |
-| `spacer_decomp_spatial(gt_chars, pred_regions, ...)` | As above, building $R$ by joining character positions to predicted regions |
-| `cdd_decomp_spatial(gt_chars, pred_regions, ...)` | Spatial CDD equivalent |
-| `jsd_distance(p, q)` | Square root of the Jensen–Shannon divergence `[0, 1]` — the default CDD metric |
-| `text_to_counter(text, mode)` | Build a character (or word, for SpAWER) frequency Counter |
+**With text only**, pass the ground truth as the page's text, or one string per SSU:
 
 ```python
-from mote_error import spacer_decomp, cdd_decomp
+from mote_error import cev
 
-bags = {"gt": gt_text, "ocr": ocr_of_gt_regions, "total": ocr_of_predicted_regions}
-sp = spacer_decomp(bags)
-cd = cdd_decomp(bags)
-print(sp.d_ocr_macro, sp.d_total_macro)
+ocr = [pytesseract.image_to_string(c) for c in preds.crops(image)]          # S
+ocr_gt = [pytesseract.image_to_string(c) for c in gt_crops]                 # S*, optional
+
+result = cev(gt_text, ocr, ocr_on_gt=ocr_gt, preds=preds)
+print(result.d_ocr, result.d_total)
 ```
 
-Components whose inputs are absent come back as `None` rather than failing. Building $R$ needs character-level positions, so a dataset with only region-level text yields `d_ocr` and `d_total` while `d_pars` and `d_int` are `None`. That pair is still enough to triage: combining MOTe with the ratio `d_ocr / d_total` predicts the dominant error source with an F1 of 0.91, using only values that are cheap to obtain. The `*_spatial` functions recover the full vector when character boxes are available.
+`preds.crops(image)` cuts out each predicted region in order, so any OCR engine gives the per-region strings in one line. `d_ocr` and `d_total` are enough to triage: combining MOTe with the ratio `d_ocr / d_total` predicts the dominant error source with an F1 of 0.91. When `gt` and `ocr_on_gt` are per-SSU lists, `d_ocr` also gets a micro score, in which errors in one SSU cannot cancel errors in another.
 
-## Visualisation
+**With character positions**, pass a `GroundTruthChars`, one OCR string per predicted region, and the predictions. `ocr_on_gt` is then a dict of SSU id to text:
 
 ```python
-from mote_error import compute_mote_masks, visualize_mote_states
-import matplotlib.pyplot as plt
+gt_chars = GroundTruthChars.from_char_table(chars, image_size=(w, h))
+result = cev(gt_chars, ocr, ocr_on_gt={1: "...", 2: "..."}, preds=preds)
+print(result.d_pars, result.d_ocr, result.d_int, result.d_total)
+```
 
-masks = compute_mote_masks(gt_ssu_map, preds)
+`result.spacer` holds the SpACER scores, macro and micro; `result.cdd` holds the CDD scores (a Jensen–Shannon distance between character distributions). Components whose inputs are absent are `None`. In character mode spaces and line breaks are dropped before counting (`ignore_whitespace=True`), since layout whitespace is rarely meaningful and character tables do not record it. Pass `mode="word"` for word-level scores.
 
-fig, ax = plt.subplots()
-visualize_mote_states(image, masks, ax=ax)
-plt.show()
+## The Character Parsing Error
+
+`cpe(gt_chars, preds)` measures the character error caused by parsing alone, assuming perfect OCR. Every prediction containing a ground-truth character emits it once, and each emission is labelled `correct`, `overlap`, `trespass` or `overlap_trespass`; characters never emitted are `missing`. CPE is the number of erroneous events per ground-truth character, and can exceed 1.
+
+```python
+from mote_error import cpe, GroundTruthChars
+
+result = cpe(GroundTruthChars.from_char_table(chars, image_size=(w, h)), preds)
+print(result.page.cpe, result.page.missing_rate, result.page.correct_rate)
+for ssu_id, counts in result.ranked():                # worst SSU first
+    print(ssu_id, counts.cpe, counts.received_rate)
+```
+
+Where character positions exist, CPE measures the exact character cost of the layout, which MOTe estimates by area. CPE should not be compared with `d_ocr`: it tracks identified characters, whereas the CEV compares anonymous counts.
+
+## The low-level toolkit
+
+`mote_error.core` has the array-level functions behind the three metrics, for custom canvases, your own rasterisation or dataset-level pooling:
+
+| Area | Functions |
+|---|---|
+| MOTe | `mote(gt_ssu_map, masks)` or `mote(GTBoxes, boxes)`, with `weight_missing`, `weight_overlap`, `weight_trespass`; `missing`, `coverage`, `overlap`, `trespass`, `excess`, `mote_class` |
+| CEV | `spacer`, `spacer_micro`, `pool_spacer`, `spacer_decomp`, `cdd_decomp`, `spacer_decomp_spatial`, `cdd_decomp_spatial`, `assign_to_gt`, `jsd_distance`, `text_to_counter` |
+| CPE | `cpe(RegionChars, regions)`, `pool_cpe` |
+| Rasterising | `compute_canvas`, `boxes_to_gt_ssu_map`, `boxes_to_pred_masks`, `boxes_to_region_pixels` |
+| Visualisation | `compute_mote_masks`, `visualize_mote_states`, `compute_class_masks`, `visualize_class_masks` |
+| Baselines | `iou`, `mean_iou`, `f1` (the instance-matching metrics MOTe is compared against in the paper) |
+
+```python
+from mote_error.core import mote, boxes_to_gt_ssu_map, boxes_to_pred_masks, compute_canvas
 ```
 
 ## Datasets
@@ -175,7 +228,7 @@ from mote_error.dataset import (
 
 # Bundled toy example (no download required)
 from mote_error import load_limerick_example
-chars_df, image, pred_boxes = load_limerick_example()
+chars, image, pred_boxes = load_limerick_example()
 ```
 
 ## Examples

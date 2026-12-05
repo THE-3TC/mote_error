@@ -3,11 +3,12 @@ spacer, spacer_micro, cdd_decomp, spacer_decomp, cdd_decomp_spatial,
 and spacer_decomp_spatial."""
 
 from collections import Counter
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
-from mote_error import (
+from mote_error.core import (
     CDDDecomposition,
     SpACERDecomposition,
     RegionChars,
@@ -18,6 +19,8 @@ from mote_error import (
     jsd_distance,
     spacer,
     spacer_micro,
+    pool_spacer,
+    assign_to_gt,
     spacer_decomp,
     spacer_decomp_spatial,
     text_to_counter,
@@ -240,10 +243,10 @@ class TestSpacerMicro:
         macro_val = spacer(ref0 + ref1, pred0 + pred1)
         micro_val = spacer_micro([ref0, ref1], [pred0, pred1])
         assert micro_val > macro_val
-        # Aggregate counts are identical so E_hat = 0 and macro = 0; micro
-        # picks up both the box-0 deletion and the box-1 insertion.
+        # Aggregate counts are identical so macro = 0; micro picks up the
+        # box-0 deletion and the box-1 insertion in E_hat as well as in D and I.
         assert macro_val == pytest.approx(0.0)
-        assert micro_val == pytest.approx((0 + 2 + 2) / (2 * 4))
+        assert micro_val == pytest.approx((4 + 2 + 2) / (2 * 4))
 
     def test_micro_insertion_not_masked_by_deletion(self):
         # Symmetric to the cancellation case above: insertion in box 0,
@@ -390,8 +393,8 @@ class TestSpACERDecomp:
         # Box 1: gt=a,   total=aaa (insertion 2, masks macro)
         d = spacer_decomp({"gt": ["aaa", "a"], "total": ["a", "aaa"]})
         assert d.d_total_macro == pytest.approx(0.0, abs=1e-9)
-        # E_hat=0, D_micro=2, I_micro=2, C=4 → 4/8
-        assert d.d_total_micro == pytest.approx(0.5)
+        # E_hat=2+2, D=2, I=2, C=4 → 8/8
+        assert d.d_total_micro == pytest.approx(1.0)
 
     def test_word_mode(self):
         d = spacer_decomp({"gt": "hello world", "total": "hello world"}, mode="word")
@@ -678,10 +681,76 @@ class TestSpACERDecompSpatial:
         d = spacer_decomp_spatial(gt, pred, ocr_gt, ocr_parse)
         assert isinstance(d, SpACERDecomposition)
 
-    def test_d_pars_micro_always_none(self):
+    def test_d_pars_micro_charges_merged_units(self):
+        # One prediction over both units: assigned to unit 1 (2 of 3 tokens),
+        # so "c" is an insertion in 1 and a deletion in 2. Macro sees nothing.
         gt, pred, ocr_gt, ocr_parse = self._perfect_setup()
         d = spacer_decomp_spatial(gt, pred, ocr_gt, ocr_parse)
-        assert d.d_pars_micro is None
+        assert d.d_pars_macro == pytest.approx(0.0)
+        assert d.d_pars_micro == pytest.approx(2 / 3)
+        assert d.d_total_micro == pytest.approx(2 / 3)
+        assert d.d_int_micro == pytest.approx(0.0)
+        assert d.units["d_pars"][1].spacer == pytest.approx(1 / 2)
+        assert d.units["d_pars"][2].spacer == pytest.approx(1.0)
+
+    def test_fine_predictions_sum_into_their_unit(self):
+        gt = _make_gt_chars([("a", 0, 0, 1), ("b", 1, 0, 1), ("c", 2, 0, 2)])
+        pred = _make_pred_pixels([(0, 0, 0), (1, 1, 0), (2, 2, 0)])
+        d = spacer_decomp_spatial(gt, pred, {}, {0: "a", 1: "b", 2: "c"})
+        assert d.d_pars_micro == d.d_int_micro == d.d_total_micro == pytest.approx(0.0)
+
+    def test_no_cancellation_between_units(self):
+        # Unit 1 missed, unit 2 read twice: same letter, so macro is 0.
+        gt = _make_gt_chars([("a", 0, 0, 1), ("a", 5, 0, 2)])
+        pred = _make_pred_pixels([(0, 5, 0), (1, 5, 0)])
+        d = spacer_decomp_spatial(gt, pred, {}, {0: "a", 1: "a"})
+        assert d.d_pars_macro == pytest.approx(0.0)
+        assert d.d_pars_micro == pytest.approx(1.0)
+
+    def test_unassigned_prediction_is_insertion(self):
+        gt = _make_gt_chars([("a", 0, 0, 1)])
+        pred = _make_pred_pixels([(0, 0, 0), (1, 9, 9)])
+        d = spacer_decomp_spatial(gt, pred, {}, {0: "a", 1: "xy"})
+        u = d.units["d_total"][None]
+        assert (u.C, u.I, u.spacer) == (0, 2, None)
+        assert d.d_total_micro == pytest.approx(2.0)
+        assert d.d_total_micro == pytest.approx(d.d_total_macro)
+
+    def test_assignment_tie_and_override(self):
+        gt = _make_gt_chars([("a", 0, 0, 2), ("b", 1, 0, 1)])
+        pred = _make_pred_pixels([(0, 0, 0), (0, 1, 0)])
+        assert assign_to_gt(gt, pred) == {0: 1}
+        d = spacer_decomp_spatial(gt, pred, {}, {0: "ab"}, pred_to_gt={0: 2})
+        assert d.units["d_pars"][1].D == 1 and d.units["d_pars"][2].I == 1
+
+    def test_region_id_zero_is_not_unassigned(self):
+        gt = _make_gt_chars([("a", 0, 0, 0)])
+        d = spacer_decomp_spatial(gt, _make_pred_pixels([(0, 0, 0)]), {0: "a"}, {0: "a"})
+        assert set(d.units["d_total"]) == {0}
+        assert d.d_total_micro == pytest.approx(0.0)
+
+    def test_random_pages_bounds_and_pooling(self):
+        rng = np.random.default_rng(0)
+        pooled, n, c = [], 0.0, 0.0
+        for _ in range(50):
+            gt = _make_gt_chars([
+                (str(rng.choice(list("abc"))), int(x), 0, int(x) // 5) for x in range(20)
+            ])
+            boxes = np.array([[rng.integers(0, 18), 0, rng.integers(1, 12), 1] for _ in range(4)], float)
+            ocr = {j: "".join(rng.choice(list("abcd"), rng.integers(0, 8))) for j in range(4)}
+            ocr_gt = {j: "".join(rng.choice(list("abcd"), rng.integers(0, 8))) for j in range(4)}
+            d = spacer_decomp_spatial(gt, boxes, ocr_gt, ocr)
+            assert d.d_total_micro <= d.d_pars_micro + d.d_int_micro + 1e-9
+            for name in ("d_pars", "d_ocr", "d_total"):
+                assert getattr(d, f"{name}_macro") <= getattr(d, f"{name}_micro") + 1e-9
+            # One unit for the whole page gives macro
+            one = spacer_decomp_spatial(replace(gt, region_ids=np.zeros(20, int)), boxes, {}, ocr)
+            assert one.d_total_micro == pytest.approx(one.d_total_macro)
+            u = list(d.units["d_total"].values())
+            pooled += u
+            n += 2 * d.d_total_micro * sum(x.C for x in u)
+            c += sum(x.C for x in u)
+        assert pool_spacer(pooled) == pytest.approx(n / (2 * c))
 
     def test_perfect_d_ocr_zero(self):
         gt, pred, ocr_gt, ocr_parse = self._perfect_setup()

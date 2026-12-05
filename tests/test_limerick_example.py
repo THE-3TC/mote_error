@@ -8,7 +8,7 @@ FileNotFoundError is the failure this suite exists to catch.
 import numpy as np
 import pytest
 
-from mote_error import (
+from mote_error.core import (
     chars_to_region_chars,
     mote,
     extract_line_boxes,

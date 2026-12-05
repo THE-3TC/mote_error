@@ -40,7 +40,7 @@ def _():
     import matplotlib.pyplot as plt
     import matplotlib.patches as patches
 
-    from mote_error import (
+    from mote_error.core import (
         load_limerick_example,
         extract_ssu_boxes,
         extract_line_boxes,
@@ -386,7 +386,7 @@ def _(mo):
 
 @app.cell
 def _(chars):
-    from mote_error import chars_to_region_chars
+    from mote_error.core import chars_to_region_chars
 
     region_chars = chars_to_region_chars(chars)
 

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import List, NamedTuple, Optional, Union
+from dataclasses import dataclass, field
+from typing import Dict, List, NamedTuple, Optional, Tuple, Union
 
 import numpy as np
 
@@ -11,7 +11,7 @@ import numpy as np
 Label = Union[str, int]
 
 
-class MOTeResult(NamedTuple):
+class MOTeComponents(NamedTuple):
     """Result of :func:`~mote_error.layout.mote`.
 
     A ``NamedTuple``, so it unpacks positionally
@@ -193,13 +193,37 @@ class CDDDecomposition:
 
 
 @dataclass(frozen=True)
+class SpACERUnit:
+    """SpACER counts of one GT unit, such as an SSU.
+
+    Kept as counts so that units can be pooled over a page or a dataset with
+    :func:`~mote_error.ocr.pool_spacer`.
+
+    Attributes:
+        E_hat: L1 norm of the unit's token count differences.
+        D:     Net deletions, max(0, ref - pred).
+        I:     Net insertions, max(0, pred - ref).
+        C:     GT token count of the unit. 0 for the unassigned unit.
+    """
+
+    E_hat: float
+    D: float
+    I: float
+    C: float
+
+    @property
+    def spacer(self) -> Optional[float]:
+        """SpACER of this unit alone, or None if it has no GT tokens."""
+        return (self.E_hat + self.D + self.I) / (2.0 * self.C) if self.C else None
+
+
+@dataclass(frozen=True)
 class SpACERDecomposition:
     """Four-way SpACER decomposition result with macro and micro variants.
 
-    Each of the four error components is computed at both macro (page-level
-    deletion/insertion counts) and micro (per-box deletion/insertion counts)
-    granularity. Both values are produced simultaneously as the computation
-    is cheap.
+    Macro scores treat the page as one unit. Micro scores compute E_hat, D and
+    I per GT unit and pool them over the page, so errors in different units
+    cannot cancel.
 
     Any component whose required keys were absent from the input dict is None.
 
@@ -210,14 +234,18 @@ class SpACERDecomposition:
         "total"   -> S  (OCR output on predicted regions)
 
     Attributes:
-        d_pars_macro:  SpACER_macro(R, Q) — parsing error, page-level D, I.
-        d_pars_micro:  SpACER_micro(R, Q) — parsing error, box-level D, I.
-        d_ocr_macro:   SpACER_macro(S*, Q) — OCR error, page-level D, I.
-        d_ocr_micro:   SpACER_micro(S*, Q) — OCR error, box-level D, I.
-        d_int_macro:   SpACER_macro(S, R)  — interaction error, page-level D, I.
-        d_int_micro:   SpACER_micro(S, R)  — interaction error, box-level D, I.
-        d_total_macro: SpACER_macro(S, Q)  — total error, page-level D, I.
-        d_total_micro: SpACER_micro(S, Q)  — total error, box-level D, I.
+        d_pars_macro:  SpACER_macro(R, Q) — parsing error, page level.
+        d_pars_micro:  SpACER_micro(R, Q) — parsing error, pooled over GT units.
+        d_ocr_macro:   SpACER_macro(S*, Q) — OCR error, page level.
+        d_ocr_micro:   SpACER_micro(S*, Q) — OCR error, pooled over GT units.
+        d_int_macro:   SpACER_macro(S, R)  — interaction error, page level.
+        d_int_micro:   SpACER_micro(S, R)  — interaction error, pooled over GT units.
+        d_total_macro: SpACER_macro(S, Q)  — total error, page level.
+        d_total_micro: SpACER_micro(S, Q)  — total error, pooled over GT units.
+        units:         Per-unit counts behind the micro scores, as
+                       ``units[component][gt_region_id]``. The key None holds
+                       predictions assigned to no GT region. Empty for the
+                       text-only ``spacer_decomp``.
     """
 
     d_pars_macro: Optional[float]
@@ -228,6 +256,107 @@ class SpACERDecomposition:
     d_int_micro: Optional[float]
     d_total_macro: Optional[float]
     d_total_micro: Optional[float]
+    units: Dict[str, Dict[Optional[int], SpACERUnit]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class CPECounts:
+    """Character Parsing Error event counts of one GT region, or of several pooled.
+
+    The ``*_rate`` properties and ``cpe`` divide by ``n_chars``, and are None
+    if it is 0. The overlap and overlap-trespass rates, and so CPE, can exceed
+    1, as a character can be emitted any number of times.
+
+    Attributes:
+        missing:          Characters in no prediction.
+        overlap:          Emissions in the character's own region beyond the first.
+        trespass:         Characters emitted only in other regions.
+        overlap_trespass: Emissions in other regions, beyond those in ``trespass``.
+        correct:          Characters emitted in their own region at least once.
+        received:         Foreign characters emitted by predictions assigned to
+                          this region.
+        n_chars:          GT characters.
+    """
+
+    missing: int
+    overlap: int
+    trespass: int
+    overlap_trespass: int
+    correct: int
+    received: int
+    n_chars: int
+
+    def _rate(self, count: int) -> Optional[float]:
+        return count / self.n_chars if self.n_chars else None
+
+    @property
+    def covered(self) -> int:
+        """Characters in at least one prediction: correct + trespass.
+
+        As MOTe coverage (1 - Missing). Not the ``covered`` state of
+        ``compute_mote_masks``, which is covered exactly once and correctly.
+        """
+        return self.correct + self.trespass
+
+    @property
+    def errors(self) -> int:
+        return self.missing + self.overlap + self.trespass + self.overlap_trespass
+
+    @property
+    def cpe(self) -> Optional[float]:
+        """Character Parsing Error: erroneous events per GT character."""
+        return self._rate(self.errors)
+
+    @property
+    def missing_rate(self) -> Optional[float]:
+        return self._rate(self.missing)
+
+    @property
+    def overlap_rate(self) -> Optional[float]:
+        return self._rate(self.overlap)
+
+    @property
+    def trespass_rate(self) -> Optional[float]:
+        return self._rate(self.trespass)
+
+    @property
+    def overlap_trespass_rate(self) -> Optional[float]:
+        return self._rate(self.overlap_trespass)
+
+    @property
+    def correct_rate(self) -> Optional[float]:
+        return self._rate(self.correct)
+
+    @property
+    def covered_rate(self) -> Optional[float]:
+        return self._rate(self.covered)
+
+    @property
+    def received_rate(self) -> Optional[float]:
+        return self._rate(self.received)
+
+
+@dataclass(frozen=True)
+class CPEResult:
+    """Character Parsing Error of one page.
+
+    Attributes:
+        page:    Counts pooled over the page.
+        units:   Counts per GT region id. The key None, present only if needed,
+                 holds what was received by predictions assigned to no region.
+        own:     Per GT character, predictions of its own region containing it.
+        foreign: Per GT character, other predictions containing it.
+    """
+
+    page: CPECounts
+    units: Dict[Optional[int], CPECounts]
+    own: np.ndarray
+    foreign: np.ndarray
+
+    def ranked(self) -> List[Tuple[int, CPECounts]]:
+        """GT regions as (id, counts), highest CPE first; regions without characters are left out."""
+        scored = [(g, c) for g, c in self.units.items() if c.n_chars]
+        return sorted(scored, key=lambda gc: (-gc[1].cpe, gc[0]))
 
 
 @dataclass

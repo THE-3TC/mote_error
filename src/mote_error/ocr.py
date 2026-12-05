@@ -1,9 +1,10 @@
 
 from collections import Counter
-from typing import Callable, List, Dict, NamedTuple, Union, Tuple, Optional
+from dataclasses import replace
+from typing import Callable, Iterable, List, Dict, NamedTuple, Union, Tuple, Optional
 import numpy as np
 
-from mote_error.types import CDDDecomposition, RegionChars, SpACERDecomposition
+from mote_error.types import CDDDecomposition, RegionChars, SpACERDecomposition, SpACERUnit
 from mote_error._distributions import PredRegions
 
 
@@ -129,6 +130,15 @@ def jsd_distance(p: Counter, q: Counter) -> float:
 # (S + D + I) / N, a pure deletion of k tokens, a pure insertion of k tokens
 # and k substitutions all score k / C.
 #
+# Micro SpACER applies the same formula to each GT unit (an SSU, or any GT
+# region) and sums numerators and denominators before dividing:
+#
+#   SpACER_micro = sum_j (E_hat_j + D_j + I_j) / (2 * sum_j C_j)
+#
+# so errors in one unit cannot cancel against another. Summing over the units
+# of a page or of a whole dataset gives the page or dataset score; see
+# SpACERUnit and pool_spacer. Macro is the case where the page is one unit.
+#
 # =============================================================================
 
 
@@ -142,6 +152,7 @@ class SpACERCounts(NamedTuple):
         I_macro: max(0, total_pred - total_ref), page-level insertion count.
         D_micro: Sum over boxes of max(0, ref_j - pred_j), box-level deletions.
         I_micro: Sum over boxes of max(0, pred_j - ref_j), box-level insertions.
+        E_hat_micro: Sum over boxes of the box-level L1 norms.
     """
 
     E_hat: float
@@ -150,6 +161,12 @@ class SpACERCounts(NamedTuple):
     I_macro: float
     D_micro: float
     I_micro: float
+    E_hat_micro: float
+
+
+def _l1(a: Counter, b: Counter) -> int:
+    """L1 distance between two count vectors."""
+    return sum(abs(a.get(t, 0) - b.get(t, 0)) for t in set(a) | set(b))
 
 
 def _spacer_counts(
@@ -168,10 +185,17 @@ def _spacer_counts(
         is non-zero and ``D_macro + I_macro == |total_ref - total_pred|``;
         at box level ``D_micro + I_micro == sum_j |ref_j - pred_j|``.
     """
+    if len(ref_boxes) != len(pred_boxes):
+        raise ValueError(
+            f"per-box lists must pair up: got {len(ref_boxes)} reference boxes and "
+            f"{len(pred_boxes)} prediction boxes. Pass page-level strings when the "
+            "boxes do not correspond one to one."
+        )
     agg_ref: Counter = Counter()
     agg_pred: Counter = Counter()
     D_micro = 0.0
     I_micro = 0.0
+    E_hat_micro = 0.0
 
     for ref_c, pred_c in zip(ref_boxes, pred_boxes):
         agg_ref += ref_c
@@ -180,9 +204,9 @@ def _spacer_counts(
         pred_total = sum(pred_c.values())
         D_micro += max(0, ref_total - pred_total)
         I_micro += max(0, pred_total - ref_total)
+        E_hat_micro += _l1(ref_c, pred_c)
 
-    all_tokens = set(agg_ref) | set(agg_pred)
-    E_hat = sum(abs(agg_ref.get(t, 0) - agg_pred.get(t, 0)) for t in all_tokens)
+    E_hat = _l1(agg_ref, agg_pred)
 
     C = float(sum(agg_ref.values()))
     total_ref = sum(agg_ref.values())
@@ -190,7 +214,9 @@ def _spacer_counts(
     D_macro = float(max(0, total_ref - total_pred))
     I_macro = float(max(0, total_pred - total_ref))
 
-    return SpACERCounts(float(E_hat), C, D_macro, I_macro, float(D_micro), float(I_micro))
+    return SpACERCounts(
+        float(E_hat), C, D_macro, I_macro, float(D_micro), float(I_micro), float(E_hat_micro)
+    )
 
 
 def _spacer_score(E_hat: float, D: float, I: float, C: float) -> float:
@@ -221,21 +247,61 @@ def spacer_micro(
     ref_boxes: List[Counter],
     pred_boxes: List[Counter],
 ) -> float:
-    """Micro SpACER from per-box token-frequency Counters.
+    """Micro SpACER from paired token-frequency Counters, one pair per GT unit.
 
-    Deletions and insertions are accumulated per box before summing, so an
-    insertion in one box cannot cancel a deletion in another (as it would in
-    the page-level macro count).
+    E_hat, D and I are all computed per unit and summed before dividing by the
+    total reference count, so neither a token nor a length error in one unit
+    can cancel against another (as it would in the page-level macro count).
+    This is the mean of the per-unit scores weighted by unit length.
 
     Args:
-        ref_boxes:  Per-box GT Counters.
-        pred_boxes: Per-box prediction Counters (same length as ref_boxes).
+        ref_boxes:  Per-unit GT Counters.
+        pred_boxes: Per-unit prediction Counters (same length as ref_boxes).
 
     Returns:
         Micro SpACER score. 0.0 when all boxes are empty. Can exceed 1.0.
     """
     k = _spacer_counts(ref_boxes, pred_boxes)
-    return _spacer_score(k.E_hat, k.D_micro, k.I_micro, k.C)
+    return _spacer_score(k.E_hat_micro, k.D_micro, k.I_micro, k.C)
+
+
+def pool_spacer(units: Iterable[SpACERUnit]) -> float:
+    """Micro SpACER of any collection of units: one page, or a whole dataset.
+
+    Args:
+        units: :class:`~mote_error.types.SpACERUnit` counts, for example
+            ``d.units["d_total"].values()`` of one page's decomposition, or of
+            many pages chained together.
+
+    Returns:
+        ``sum(numerators) / (2 * sum(C))``. 0.0 when the pooled C is 0.
+    """
+    units = list(units)
+    return _spacer_score(
+        sum(u.E_hat for u in units),
+        sum(u.D for u in units),
+        sum(u.I for u in units),
+        sum(u.C for u in units),
+    )
+
+
+def _spacer_units(
+    ref: Dict[Optional[int], Counter],
+    pred: Dict[Optional[int], Counter],
+    gt: Dict[Optional[int], Counter],
+) -> Dict[Optional[int], SpACERUnit]:
+    """Per-unit counts of pred against ref, with C taken from the ground truth."""
+    out = {}
+    for j in sorted(set(ref) | set(pred) | set(gt), key=lambda k: (k is None, k)):
+        ref_c, pred_c = ref.get(j, Counter()), pred.get(j, Counter())
+        net = sum(pred_c.values()) - sum(ref_c.values())
+        out[j] = SpACERUnit(
+            E_hat=_l1(ref_c, pred_c),
+            D=max(0, -net),
+            I=max(0, net),
+            C=sum(gt.get(j, Counter()).values()),
+        )
+    return out
 
 
 # =============================================================================
@@ -349,7 +415,7 @@ def spacer_decomp(
         k = _spacer_counts(box_counters[ref_key], box_counters[pred_key])
         return (
             _spacer_score(k.E_hat, k.D_macro, k.I_macro, k.C),
-            _spacer_score(k.E_hat, k.D_micro, k.I_micro, k.C),
+            _spacer_score(k.E_hat_micro, k.D_micro, k.I_micro, k.C),
         )
 
     pars_mac, pars_mic = _cmp("gt", "parsing")
@@ -383,10 +449,12 @@ def spacer_decomp(
 #   pred_parse_ocr    Dict[int,str] -> S  (OCR on predicted regions, keyed
 #                                      by pred_region_id)
 #
-# d_pars_micro is None: GT and predicted regions use different id spaces with
-# no natural pairing, so per-box deletions and insertions cannot be
-# meaningfully accumulated.
-# All other macro and micro components are computed when data is available.
+# The micro scores are all computed per GT region. Each predicted region is
+# assigned to one GT region (by default the one holding most of the GT tokens
+# it contains), and everything it contains or reads counts towards that region.
+# Predicted regions holding no GT token are unassigned and count as insertions.
+# All four micro components are divided by the same GT token count, so
+# d_total_micro <= d_pars_micro + d_int_micro.
 #
 # =============================================================================
 
@@ -430,11 +498,35 @@ def cdd_decomp_spatial(
     S_star = text_to_counter(list(pred_gt_ocr.values()), mode) if pred_gt_ocr else Counter()
     S = text_to_counter(list(pred_parse_ocr.values()), mode) if pred_parse_ocr else Counter()
 
-    return cdd_decomp(
-        {"gt": Q, "parsing": R_agg, "ocr": S_star, "total": S},
-        metric=metric,
-        mode=mode,
-    )
+    bags = {"gt": Q, "parsing": R_agg}
+    if pred_gt_ocr:
+        bags["ocr"] = S_star
+    if pred_parse_ocr:
+        bags["total"] = S
+    return cdd_decomp(bags, metric=metric, mode=mode)
+
+
+def assign_to_gt(gt_chars: RegionChars, pred_regions: PredRegions) -> Dict[int, int]:
+    """Assign each predicted region to the GT region holding most of its GT tokens.
+
+    Ties go to the lowest GT region id. Predicted regions containing no GT
+    token are left out. This is MOTe's ownership rule with area replaced by
+    token count, as the OCR decompositions have no GT geometry.
+
+    Args:
+        gt_chars:     GT characters with pixel midpoints and GT region ids.
+        pred_regions: Predicted regions, as in :func:`spacer_decomp_spatial`.
+
+    Returns:
+        Dict mapping predicted region id to GT region id.
+    """
+    from mote_error._distributions import build_R_spatial
+
+    ids = replace(gt_chars, tokens=gt_chars.region_ids.astype(object))
+    _, per_pred = build_R_spatial(ids, pred_regions)
+    return {
+        j: int(min(counts, key=lambda g: (-counts[g], g))) for j, counts in per_pred.items()
+    }
 
 
 def spacer_decomp_spatial(
@@ -443,97 +535,81 @@ def spacer_decomp_spatial(
     pred_gt_ocr: Dict[int, str],
     pred_parse_ocr: Dict[int, str],
     mode: str = "char",
+    pred_to_gt: Optional[Dict[int, int]] = None,
 ) -> SpACERDecomposition:
     """SpACER decomposition from four structured spatial inputs.
 
-    Builds per-region paired lists for micro scores where a natural pairing
-    exists. ``d_pars_micro`` is always ``None`` because GT and predicted
-    regions use different id spaces with no natural 1:1 pairing.
+    Macro scores treat the page as one unit. Micro scores are computed per GT
+    region and pooled over the page: a predicted region's tokens count towards
+    the GT region it is assigned to. A GT region should therefore be a unit
+    whose text belongs together, such as an SSU. With GT finer than that (for
+    example lines), a predicted region spanning several is penalised as
+    misassigned even if its text is perfect.
 
     Args:
         gt_chars:           GT characters with pixel midpoints and GT region
                             ids.
-        pred_region_pixels: Pixel membership for predicted regions.
+        pred_region_pixels: Pixel membership for predicted regions, or an
+                            (M, 4) array of [x, y, w, h] boxes.
         pred_gt_ocr:        OCR output on GT regions keyed by GT region id.
         pred_parse_ocr:     OCR output on predicted regions keyed by
                             predicted region id.
         mode:               ``'char'`` (default) or ``'word'``.
+        pred_to_gt:         GT region id of each predicted region id. Regions
+                            left out are unassigned. Defaults to
+                            :func:`assign_to_gt`.
 
     Returns:
-        :class:`SpACERDecomposition`. ``d_pars_micro`` is always ``None``.
-        Other components requiring absent data are also ``None``.
+        :class:`SpACERDecomposition`, with the per-GT-region counts in
+        ``units``. Components requiring absent data are ``None``.
     """
     from mote_error._distributions import build_R_spatial
 
     Q = Counter(gt_chars.tokens.tolist())
     R_agg, R_per_pred = build_R_spatial(gt_chars, pred_region_pixels)
+    if pred_to_gt is None:
+        pred_to_gt = assign_to_gt(gt_chars, pred_region_pixels)
 
-    # --- d_pars (macro only) ---
-    pars_mac: Optional[float] = None
+    def _by_gt(per_pred: Dict[int, Counter]) -> Dict[Optional[int], Counter]:
+        """Sum the predicted regions assigned to each GT region (None = unassigned)."""
+        out: Dict[Optional[int], Counter] = {}
+        for j, counts in per_pred.items():
+            out.setdefault(pred_to_gt.get(j), Counter()).update(counts)
+        return out
+
+    def _macro(ref: Counter, pred: Counter) -> float:
+        k = _spacer_counts([ref], [pred])
+        return _spacer_score(k.E_hat, k.D_macro, k.I_macro, k.C)
+
+    Q_j: Dict[Optional[int], Counter] = {}
+    for tok, rid in zip(gt_chars.tokens.tolist(), gt_chars.region_ids.tolist()):
+        Q_j.setdefault(rid, Counter())[tok] += 1
+    R_j = _by_gt(R_per_pred)
+
+    macro: Dict[str, float] = {}
+    units: Dict[str, Dict[Optional[int], SpACERUnit]] = {}
+
     if Q or R_agg:
-        k = _spacer_counts([Q], [R_agg])
-        pars_mac = _spacer_score(k.E_hat, k.D_macro, k.I_macro, k.C)
+        macro["d_pars"] = _macro(Q, R_agg)
+        units["d_pars"] = _spacer_units(Q_j, R_j, Q_j)
 
-    # --- d_ocr (macro + micro, paired on gt_region_id) ---
-    ocr_mac: Optional[float] = None
-    ocr_mic: Optional[float] = None
     if pred_gt_ocr:
-        # Per-GT-region GT char counts, keyed by region_id.
-        gt_per_region: Dict[int, Counter] = {}
-        for tok, rid in zip(gt_chars.tokens.tolist(), gt_chars.region_ids.tolist()):
-            if rid not in gt_per_region:
-                gt_per_region[rid] = Counter()
-            gt_per_region[rid][tok] += 1
+        S_star_j = {rid: text_to_counter(text, mode) for rid, text in pred_gt_ocr.items()}
+        macro["d_ocr"] = _macro(Q, sum(S_star_j.values(), Counter()))
+        units["d_ocr"] = _spacer_units(Q_j, S_star_j, Q_j)
 
-        all_gt_ids = sorted(set(gt_per_region) | set(pred_gt_ocr))
-        ocr_ref = [gt_per_region.get(rid, Counter()) for rid in all_gt_ids]
-        ocr_pred = [
-            text_to_counter(pred_gt_ocr[rid], mode) if rid in pred_gt_ocr else Counter()
-            for rid in all_gt_ids
-        ]
-        k = _spacer_counts(ocr_ref, ocr_pred)
-        ocr_mac = _spacer_score(k.E_hat, k.D_macro, k.I_macro, k.C)
-        ocr_mic = _spacer_score(k.E_hat, k.D_micro, k.I_micro, k.C)
-
-    # --- d_int and d_total (macro + micro, paired on pred_region_id) ---
-    int_mac: Optional[float] = None
-    int_mic: Optional[float] = None
-    tot_mac: Optional[float] = None
-    tot_mic: Optional[float] = None
     if pred_parse_ocr:
-        all_pred_ids = sorted(set(R_per_pred) | set(pred_parse_ocr))
-        pred_ref = [R_per_pred.get(rid, Counter()) for rid in all_pred_ids]
-        pred_s = [
-            text_to_counter(pred_parse_ocr[rid], mode) if rid in pred_parse_ocr else Counter()
-            for rid in all_pred_ids
-        ]
+        S_per_pred = {j: text_to_counter(text, mode) for j, text in pred_parse_ocr.items()}
+        S_agg = sum(S_per_pred.values(), Counter())
+        S_j = _by_gt(S_per_pred)
+        macro["d_int"] = _macro(R_agg, S_agg)
+        units["d_int"] = _spacer_units(R_j, S_j, Q_j)
+        macro["d_total"] = _macro(Q, S_agg)
+        units["d_total"] = _spacer_units(Q_j, S_j, Q_j)
 
-        # d_int: R vs S per predicted region.
-        k = _spacer_counts(pred_ref, pred_s)
-        int_mac = _spacer_score(k.E_hat, k.D_macro, k.I_macro, k.C)
-        int_mic = _spacer_score(k.E_hat, k.D_micro, k.I_micro, k.C)
-
-        # d_total: Q (aggregate) vs S (aggregate + per predicted region).
-        # D_micro / I_micro use R_j as reference (= Q chars in predicted
-        # region j), identical to d_int_micro. E_hat, D_macro and I_macro
-        # differ: they use Q vs S_agg.
-        S_agg = Counter(tok for c in pred_s for tok in c.elements())
-        all_tokens = set(Q) | set(S_agg)
-        E_hat_total = float(sum(abs(Q.get(t, 0) - S_agg.get(t, 0)) for t in all_tokens))
-        C_total = float(sum(Q.values()))
-        n_S = sum(S_agg.values())
-        D_total_mac = float(max(0, C_total - n_S))
-        I_total_mac = float(max(0, n_S - C_total))
-        tot_mac = _spacer_score(E_hat_total, D_total_mac, I_total_mac, C_total)
-        tot_mic = _spacer_score(E_hat_total, k.D_micro, k.I_micro, C_total)
-
+    micro = {name: pool_spacer(u.values()) for name, u in units.items()}
     return SpACERDecomposition(
-        d_pars_macro=pars_mac,
-        d_pars_micro=None,
-        d_ocr_macro=ocr_mac,
-        d_ocr_micro=ocr_mic,
-        d_int_macro=int_mac,
-        d_int_micro=int_mic,
-        d_total_macro=tot_mac,
-        d_total_micro=tot_mic,
+        **{f"{n}_macro": macro.get(n) for n in ("d_pars", "d_ocr", "d_int", "d_total")},
+        **{f"{n}_micro": micro.get(n) for n in ("d_pars", "d_ocr", "d_int", "d_total")},
+        units=units,
     )

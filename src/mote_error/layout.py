@@ -17,7 +17,7 @@ from typing import List, Dict, Any, Union, Tuple, Optional, Iterable, Sequence, 
 import numpy as np
 import collections
 
-from mote_error.types import GTBoxes, MaskInstance, MOTeResult
+from mote_error.types import GTBoxes, MaskInstance, MOTeComponents
 from mote_error.adapters import calculate_intersection_area as _calculate_intersection_area
 from mote_error._core import (
     _as_pred_masks,
@@ -299,7 +299,7 @@ def mote(
     weight_missing: float = 1.0,
     weight_overlap: float = 1.0,
     weight_trespass: float = 1.0,
-) -> MOTeResult:
+) -> MOTeComponents:
     """Compute the MOTe error and its decomposition for a set of predictions.
 
     ``MOTe = w_M * Missing + w_O * Overlap + w_T * Trespass``. Excess is
@@ -347,7 +347,7 @@ def mote(
         weight_trespass: Weight applied to Trespass (default 1.0).
 
     Returns:
-        A :class:`~mote_error.types.MOTeResult` named tuple
+        A :class:`~mote_error.types.MOTeComponents` named tuple
         ``(mote, missing, overlap, trespass, excess)``.
 
     Raises:
@@ -376,7 +376,7 @@ def mote(
         T = trespass(gt_ssu_map, pred_masks)
         E = excess(gt_ssu_map, pred_masks)
     error = (weight_missing * M) + (weight_overlap * O) + (weight_trespass * T)
-    return MOTeResult(float(error), float(M), float(O), float(T), float(E))
+    return MOTeComponents(float(error), float(M), float(O), float(T), float(E))
 
 
 

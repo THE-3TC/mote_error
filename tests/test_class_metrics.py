@@ -570,7 +570,7 @@ class TestMissingByClass:
         np.testing.assert_allclose(result.missing_rate, [0.0, 0.0])
 
     def test_single_class_rate_matches_scalar_missing(self):
-        from mote_error import missing
+        from mote_error.core import missing
 
         gt = _make_gt_ssu_map(H, W, {1: (0, 4, 0, 10), 2: (6, 10, 0, 6)})
         preds = [_mask(H, W, 0, 3, 0, 7, "A"), _mask(H, W, 7, 10, 2, 9, "A")]

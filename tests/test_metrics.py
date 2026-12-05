@@ -14,7 +14,7 @@ from mote_error.layout import (
     excess,
     mote,
 )
-from mote_error.types import MOTeResult
+from mote_error.types import MOTeComponents
 from tests.reference_metrics import (
     coverage as ref_coverage,
     overlap as ref_overlap,
@@ -1012,7 +1012,7 @@ class TestMOTe:
         gt_map = _boxes_to_gt_ssu_map(gt, image_width=100, image_height=100)
         pred_masks = _boxes_to_pred_masks(gt, image_width=100, image_height=100)
         result = mote(gt_map, pred_masks)
-        assert isinstance(result, MOTeResult)
+        assert isinstance(result, MOTeComponents)
         err, M, O, T, E = result
         assert (err, M, O, T, E) == (
             result.mote,

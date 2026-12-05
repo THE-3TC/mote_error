@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from mote_error import GTBoxes, mote
+from mote_error.core import GTBoxes, mote
 from mote_error.types import MaskInstance
 from mote_error.adapters import boxes_to_gt_ssu_map, boxes_to_pred_masks
 from mote_error._core_bbox import (
