@@ -30,10 +30,12 @@ ignores them is not the page's layout. Each has empty text and is always its
 own SSU. Separators and noise are not read: they are not content. Pass
 ``text_only=True`` for text regions alone.
 
-Ground truth needs SSU ids. Use the ones in the file
-(``page.custom("structure", "id")`` for PAGE tagged by the experiments'
-tagger, ``page.attribute("SSU")`` for ALTO), or infer them from the file's
-classes and reading order with :func:`~mote_error.tag_ssus`.
+Ground truth needs SSU ids. Files that state them in the conventions the
+writers use (PAGE ``<Label type="ssu">``, ALTO tags with ``TYPE="ssu"``)
+fill :attr:`TextRegions.ssu_ids`. Others can be read by hand
+(``page.custom("structure", "id")`` or ``page.attribute("SSU")`` for files
+from the legacy taggers), or inferred from the file's classes and reading
+order with :func:`~mote_error.tag_ssus`.
 """
 
 from __future__ import annotations
@@ -68,7 +70,7 @@ LEVELS = ("region", "line", "word")
 
 @dataclass(frozen=True)
 class TextRegions:
-    """Regions and their text, read from one PAGE or ALTO page.
+    """Regions and their text: one page from a file reader or a dataframe.
 
     Attributes:
         polygons: One ``(K, 2)`` pixel polygon per region (a rectangle for
@@ -78,7 +80,8 @@ class TextRegions:
         image_size: ``(width, height)`` of the pixel frame, if the file
             records it or it was given.
         ids: Each region's ``id`` / ``ID`` attribute.
-        labels: Each region's class: the PAGE ``type`` (region level only),
+        labels: Each region's class: the PAGE ``type`` (region level only;
+            for ``type="other"`` or none, a ``custom`` ``structure`` type),
             for ALTO the ``LABEL`` of the tag its ``TAGREFS`` points to, or
             for METS the ``TYPE`` of the logical ``div`` listing it. None
             when the file gives no classes.
@@ -88,10 +91,16 @@ class TextRegions:
             PAGE's ``<ReadingOrder>`` (region level only) or METS articles
             (one group each). No SSU crosses a group. None means the file
             has none, so document order is all there is.
-        source_format: ``"page"``, ``"alto"``, ``"mets"`` or ``"doclang"``.
+        source_format: ``"page"``, ``"alto"``, ``"mets"``, ``"doclang"`` or
+            ``"dataframe"``.
         is_text: Whether each region holds text. Non-text regions (images,
             graphics, ...) have empty text and are always their own SSU.
             None means every region is text.
+        ssu_ids: Each region's SSU, when the source states them: a PAGE
+            ``<Labels><Label type="ssu" value="X"/></Labels>``, an ALTO
+            ``TAGREFS`` tag with ``TYPE="ssu"``, or a dataframe's ``ssu_id``
+            column. :meth:`to_ground_truth` uses them
+            by default. None when the source states none.
     """
 
     polygons: List[Polygon]
@@ -104,6 +113,7 @@ class TextRegions:
     reading_order: Optional[List[List[int]]] = None
     source_format: str = "page"
     is_text: Optional[List[bool]] = None
+    ssu_ids: Optional[List[Optional[Hashable]]] = None
 
     def __len__(self) -> int:
         return len(self.texts)
@@ -152,8 +162,9 @@ class TextRegions:
                 ints); regions sharing a label share an SSU. Regions whose
                 label is None each become their own SSU, with a warning. Get
                 them from :func:`~mote_error.tag_ssus`, or from the file with
-                :meth:`custom` or :meth:`attribute`. Without ``ssu_ids`` each
-                region is its own SSU and a warning is given; pass
+                :meth:`custom` or :meth:`attribute`. Without ``ssu_ids`` the
+                source's own :attr:`ssu_ids` are used; if it has none, each
+                region is its own SSU and a warning is given. Pass
                 ``"per_region"`` to choose that deliberately.
             image_size: ``(width, height)``, if the file does not record it.
         """
@@ -161,6 +172,8 @@ class TextRegions:
         if size is None:
             raise ValueError("this file does not record the image size; pass image_size=(width, height)")
         size = _check_image_size(size)
+        if ssu_ids is None:
+            ssu_ids = self.ssu_ids
         if ssu_ids is not None and not isinstance(ssu_ids, str):
             ssu_ids = _label_ids(list(ssu_ids), len(self))
         labels = self.labels if self.labels is not None and all(l is not None for l in self.labels) else None
@@ -203,6 +216,164 @@ class TextRegions:
             out.append(entries[0][field] if entries else None)
         return out
 
+    # -- DataFrames ---------------------------------------------------------
+
+    @classmethod
+    def from_dataframe(
+        cls,
+        df: Any,
+        *,
+        columns: Optional[Dict[str, str]] = None,
+        image_size: Optional[ImageSize] = None,
+    ) -> "TextRegions":
+        """One page's regions from a pandas DataFrame, one row per region.
+
+        The standard columns (all optional except the geometry and the image
+        size) are:
+
+        ===================================  =========================================
+        ``filename``                         the page; at most one here (see
+                                             :meth:`pages_from_dataframe`)
+        ``image_width``, ``image_height``    the page size in pixels
+        ``id``                               the region's id
+        ``x``, ``y``, ``width``, ``height``  its box in pixels...
+        ``polygon_points``                   ...or its polygon, ``"x,y x,y ..."``
+                                             (used where present)
+        ``text``                             its text (empty if missing)
+        ``class``                            its class
+        ``ssu_id``                           its SSU
+        ``is_text``                          False for images, graphics, ...;
+                                             inferred from ``class`` if absent
+        ``confidence``                       a prediction score
+        ===================================  =========================================
+
+        Rows are taken in reading order. :meth:`to_dataframe` writes the same
+        columns, so the two round-trip.
+
+        Args:
+            df: The DataFrame.
+            columns: Your names for any standard columns, e.g.
+                ``{"text": "gt_text", "filename": "page_id"}``.
+            image_size: ``(width, height)``, if the frame has no
+                ``image_width`` / ``image_height`` columns.
+        """
+        col = _df_columns(df, columns)
+        if col["filename"] is not None and df[col["filename"]].nunique() > 1:
+            raise ValueError(
+                f"the frame holds {df[col['filename']].nunique()} pages ({col['filename']!r} column); "
+                "use TextRegions.pages_from_dataframe() to read one TextRegions per page")
+        size = image_size
+        if size is None and col["image_width"] is not None and col["image_height"] is not None and len(df):
+            sizes = df[[col["image_width"], col["image_height"]]].drop_duplicates()
+            if len(sizes) > 1:
+                raise ValueError("the rows disagree on the image size; pass image_size=(width, height)")
+            size = (int(sizes.iloc[0, 0]), int(sizes.iloc[0, 1]))
+        if size is not None:
+            size = _check_image_size(size)
+
+        polys: List[Polygon] = []
+        for i, r in enumerate(df.to_dict("records")):
+            pts = r.get(col["polygon_points"]) if col["polygon_points"] else None
+            if isinstance(pts, str) and pts.strip():
+                nums = [float(v) for v in _NUMBER_RE.findall(pts)]
+                if len(nums) < 6 or len(nums) % 2:
+                    raise ValueError(f"row {i}: polygon_points needs at least 3 x,y pairs, got {pts!r}")
+                polys.append(np.array(nums, dtype=np.float64).reshape(-1, 2))
+                continue
+            box = [r.get(col[k]) if col[k] else None for k in ("x", "y", "width", "height")]
+            if any(_missing(v) for v in box):
+                raise ValueError(f"row {i} has neither polygon_points nor x, y, width and height")
+            x, y, w, h = (float(v) for v in box)
+            polys.append(np.array([[x, y], [x + w, y], [x + w, y + h], [x, y + h]], dtype=np.float64))
+
+        def column(name: str) -> List[Any]:
+            if col[name] is None:
+                return [None] * len(df)
+            return [None if _missing(v) else v for v in df[col[name]].tolist()]
+
+        texts = [str(t) if t is not None else "" for t in column("text")]
+        labels: Optional[List[Optional[str]]] = [str(l) if l is not None else None for l in column("class")]
+        if all(l is None for l in labels):  # type: ignore[union-attr]
+            labels = None
+        ssu = [_tidy_id(v) for v in column("ssu_id")]
+        if col["is_text"] is not None:
+            is_text = [True if v is None else bool(v) for v in column("is_text")]
+        else:
+            is_text = [not _is_non_text_class(l) for l in (labels or [None] * len(df))]
+        attrs = [{} if c is None else {"confidence": str(c)} for c in column("confidence")]
+        return cls(
+            polygons=polys, texts=texts, image_size=size,
+            ids=[None if v is None else str(_tidy_id(v)) for v in column("id")],
+            labels=labels, attributes=attrs, level="region", reading_order=None,
+            source_format="dataframe", is_text=is_text,
+            ssu_ids=ssu if any(v is not None for v in ssu) else None,
+        )
+
+    @classmethod
+    def pages_from_dataframe(
+        cls,
+        df: Any,
+        *,
+        columns: Optional[Dict[str, str]] = None,
+        image_sizes: Optional[Dict[str, ImageSize]] = None,
+    ) -> Dict[str, "TextRegions"]:
+        """Every page of a DataFrame, as ``{filename: TextRegions}`` in first-seen order.
+
+        Columns are as for :meth:`from_dataframe`; ``image_sizes`` maps a
+        filename to its ``(width, height)`` when the frame has no size
+        columns.
+        """
+        col = _df_columns(df, columns)
+        if col["filename"] is None:
+            name = (columns or {}).get("filename", "filename")
+            raise ValueError(f"no {name!r} column to split pages by; for one page use from_dataframe()")
+        out: Dict[str, TextRegions] = {}
+        for name, rows in df.groupby(col["filename"], sort=False):
+            size = (image_sizes or {}).get(name)
+            out[name] = cls.from_dataframe(rows, columns=columns, image_size=size)
+        return out
+
+    def to_dataframe(
+        self,
+        *,
+        filename: Optional[str] = None,
+        ssu_ids: Optional[Sequence[Optional[Hashable]]] = None,
+    ) -> Any:
+        """The regions as a pandas DataFrame, one row per region, in order.
+
+        Columns are the standard ones of :meth:`from_dataframe`; ``x``,
+        ``y``, ``width``, ``height`` give each region's bounding box and
+        ``polygon_points`` its exact shape. Concatenate pages with
+        ``pd.concat([page.to_dataframe(filename=name) for ...])``.
+
+        Args:
+            filename: Added as a ``filename`` column, to tell pages apart.
+            ssu_ids: The SSU of each region; defaults to :attr:`ssu_ids`.
+        """
+        import pandas as pd
+
+        ssu = list(ssu_ids) if ssu_ids is not None else self.ssu_ids
+        if ssu is not None and len(ssu) != len(self):
+            raise ValueError(f"got {len(ssu)} ssu_ids for {len(self)} regions")
+        w, h = self.image_size if self.image_size is not None else (None, None)
+        rows = []
+        for i, poly in enumerate(self.polygons):
+            x0, y0 = poly.min(axis=0)
+            x1, y1 = poly.max(axis=0)
+            rows.append({
+                **({"filename": filename} if filename is not None else {}),
+                "image_width": w, "image_height": h,
+                "id": self.ids[i],
+                "x": float(x0), "y": float(y0), "width": float(x1 - x0), "height": float(y1 - y0),
+                "polygon_points": " ".join(f"{px:g},{py:g}" for px, py in poly),
+                "text": self.texts[i],
+                "class": self.labels[i] if self.labels is not None else None,
+                "ssu_id": ssu[i] if ssu is not None else None,
+                "is_text": self.is_text[i] if self.is_text is not None else True,
+                "confidence": _to_float(self.attributes[i].get("confidence")),
+            })
+        return pd.DataFrame(rows, columns=(["filename"] if filename is not None else []) + _DF_COLUMNS[1:])
+
 
 def _label_ids(labels: List[Optional[Hashable]], n: int) -> List[int]:
     """Map arbitrary SSU labels to positive ints, first seen first; None -> its own id."""
@@ -226,6 +397,52 @@ def _label_ids(labels: List[Optional[Hashable]], n: int) -> List[int]:
                 out[i] = nxt
                 nxt += 1
     return out
+
+
+_DF_COLUMNS = ["filename", "image_width", "image_height", "id", "x", "y", "width", "height",
+               "polygon_points", "text", "class", "ssu_id", "is_text", "confidence"]
+# Classes read as non-text when a frame has no is_text column (compared lower-case, "-"/" " as "_")
+_NON_TEXT_CLASSES = {"image", "picture", "figure", "illustration", "photo", "photograph", "graphic",
+                     "graphical_element", "line_drawing", "drawing", "chart", "map", "logo",
+                     "ornament", "decoration", "stamp", "signature", "barcode", "qr_code"}
+
+
+def _df_columns(df: Any, columns: Optional[Dict[str, str]]) -> Dict[str, Optional[str]]:
+    """Standard column -> the frame's column for it, or None when the frame lacks it."""
+    names = {**{c: c for c in _DF_COLUMNS}, **(columns or {})}
+    unknown = set(columns or {}) - set(_DF_COLUMNS)
+    if unknown:
+        raise ValueError(f"unknown standard columns {sorted(unknown)}; they are {_DF_COLUMNS}")
+    return {c: (names[c] if names[c] in df.columns else None) for c in _DF_COLUMNS}
+
+
+def _missing(v: Any) -> bool:
+    if v is None:
+        return True
+    try:
+        return bool(np.isnan(v))
+    except (TypeError, ValueError):
+        return False
+
+
+def _tidy_id(v: Any) -> Any:
+    """``1.0`` -> ``1``: CSV readers turn integer ids into floats when a column has gaps."""
+    if isinstance(v, (float, np.floating)) and float(v).is_integer():
+        return int(v)
+    if isinstance(v, np.integer):
+        return int(v)
+    return v
+
+
+def _to_float(v: Optional[str]) -> Optional[float]:
+    try:
+        return float(v) if v is not None else None
+    except ValueError:
+        return None
+
+
+def _is_non_text_class(label: Optional[str]) -> bool:
+    return label is not None and re.sub(r"[\s-]+", "_", label.strip().lower()) in _NON_TEXT_CLASSES
 
 
 _CUSTOM_RE = re.compile(r"([\w-]+)\s*\{([^}]*)\}")
@@ -368,7 +585,7 @@ def _page_reading_order(page: ET.Element, ids: List[Optional[str]]) -> Optional[
         return None
     index = {rid: i for i, rid in enumerate(ids) if rid is not None}
     groups = []
-    for group in _iter(ro, "OrderedGroup"):
+    for group in (e for e in ro.iter() if _local(e.tag) in ("OrderedGroup", "OrderedGroupIndexed")):
         refs = _children(group, "RegionRefIndexed")
         if not refs:
             continue
@@ -377,6 +594,26 @@ def _page_reading_order(page: ET.Element, ids: List[Optional[str]]) -> Optional[
         if members:
             groups.append(members)
     return groups
+
+
+def _page_structure(el: ET.Element) -> Optional[str]:
+    """A region's class from a ``custom="structure {type:...}"`` entry, as Transkribus writes.
+
+    ``type:ssu`` (written by the legacy SSU taggers to hold an SSU id) is not a class.
+    """
+    for key, fields in _parse_custom(el.get("custom", "")):
+        if key == "structure" and fields.get("type") not in (None, "ssu"):
+            return fields["type"]
+    return None
+
+
+def _page_ssu(el: ET.Element) -> Optional[str]:
+    """A region's SSU from its ``<Labels><Label type="ssu" value="X"/></Labels>``."""
+    for labels in _children(el, "Labels"):
+        for label in _children(labels, "Label"):
+            if label.get("type") == "ssu" and label.get("value") is not None:
+                return label.get("value")
+    return None
 
 
 def read_page_xml(
@@ -388,6 +625,12 @@ def read_page_xml(
     text_only: bool = False,
 ) -> TextRegions:
     """Read the regions of a PAGE XML file (any version from 2010).
+
+    Classes are each ``TextRegion``'s ``type``; where that is ``"other"`` or
+    missing, a ``custom="structure {type:...}"`` entry (as Transkribus
+    writes) is used. SSU ids written as ``<Labels><Label type="ssu"
+    value="X"/></Labels>`` (as :func:`~mote_error.write_page_xml` writes)
+    fill :attr:`TextRegions.ssu_ids`.
 
     At ``level="region"`` the non-text regions are read too: images,
     graphics, line drawings, charts, maps, tables, maths, chemistry, music,
@@ -434,7 +677,7 @@ def read_page_xml(
         elements = [e for e in elements
                     if not any(_local(d.tag) in names for d in e.iter() if d is not e)]
 
-    polys, texts, ids, labels, attrs, is_text = [], [], [], [], [], []
+    polys, texts, ids, labels, attrs, is_text, ssu = [], [], [], [], [], [], []
     skipped: Dict[str, int] = {}
     for el in elements:
         poly = _page_points(el)
@@ -446,9 +689,15 @@ def read_page_xml(
         polys.append(poly)
         texts.append(_page_text(el, reading) if text_el else _text_equiv(el, reading))
         ids.append(el.get("id"))
-        labels.append(el.get("type") if text_el else _PAGE_NON_TEXT[name])
+        structure, ssu_id = _page_structure(el), _page_ssu(el)
+        if text_el:
+            typ = el.get("type")
+            labels.append(typ if typ and typ != "other" else (structure or typ))
+        else:
+            labels.append(structure or _PAGE_NON_TEXT[name])
         attrs.append(dict(el.attrib))
         is_text.append(text_el)
+        ssu.append(ssu_id)
     if skipped:
         counts = ", ".join(f"{n} {name}" for name, n in skipped.items())
         warnings.warn(f"{counts} elements have no coordinates and were skipped", UserWarning, stacklevel=2)
@@ -465,6 +714,7 @@ def read_page_xml(
         attributes=attrs, level=level,
         reading_order=_page_reading_order(page, ids) if is_region else None,
         source_format="page", is_text=is_text,
+        ssu_ids=ssu if any(v is not None for v in ssu) else None,
     )
 
 
@@ -521,13 +771,15 @@ def _alto_shape(el: ET.Element) -> Optional[Polygon]:
     return np.array(nums, dtype=np.float64).reshape(-1, 2)
 
 
-def _alto_tags(root: ET.Element) -> Dict[str, str]:
-    """Tag ID -> LABEL for the tags that name a class (not named entities or roles)."""
+def _alto_tags(root: ET.Element, ssu: bool = False) -> Dict[str, str]:
+    """Tag ID -> LABEL for the tags that name a class (not named entities or roles),
+    or with ``ssu`` for the tags with ``TYPE="ssu"``, which name an SSU instead."""
     out: Dict[str, str] = {}
     for tags in _iter(root, "Tags"):
         for tag in tags:
             if _local(tag.tag) in _ALTO_CLASS_TAGS and tag.get("ID") and tag.get("LABEL"):
-                out[tag.get("ID")] = tag.get("LABEL")
+                if ((tag.get("TYPE") or "").lower() == "ssu") == ssu:
+                    out[tag.get("ID")] = tag.get("LABEL")
     return out
 
 
@@ -559,6 +811,7 @@ def _read_alto_page(
     dpi: Optional[float],
     text_only: bool = False,
     elements: Optional[List[ET.Element]] = None,
+    ssu_tags: Optional[Dict[str, str]] = None,
 ) -> TextRegions:
     """One ALTO page; ``elements``, if given, collects each region's element."""
     page_dims = None
@@ -588,7 +841,7 @@ def _read_alto_page(
     names = {_ALTO_ELEMENT[level]}
     if level == "region" and not text_only:
         names |= set(_ALTO_NON_TEXT)
-    polys, texts, ids, labels, attrs, is_text = [], [], [], [], [], []
+    polys, texts, ids, labels, attrs, is_text, ssu = [], [], [], [], [], [], []
     skipped = 0
     for el in (e for e in page.iter() if _local(e.tag) in names):
         poly = _alto_shape(el)
@@ -609,6 +862,7 @@ def _read_alto_page(
         labels.append(_alto_label(el, tags) or (None if text_el else _ALTO_NON_TEXT[name]))
         attrs.append(dict(el.attrib))
         is_text.append(text_el)
+        ssu.append(_alto_label(el, ssu_tags or {}))
     if skipped:
         warnings.warn(f"{skipped} {' / '.join(sorted(names))} elements have no position and were skipped",
                       UserWarning, stacklevel=3)
@@ -616,6 +870,7 @@ def _read_alto_page(
         polygons=polys, texts=texts, image_size=size, ids=ids,
         labels=labels if any(l is not None for l in labels) else None,
         attributes=attrs, level=level, reading_order=None, source_format="alto", is_text=is_text,
+        ssu_ids=ssu if any(v is not None for v in ssu) else None,
     )
 
 
@@ -643,7 +898,10 @@ def read_alto(
     Transkribus and eScriptorium write one for curved or warped lines),
     otherwise its ``HPOS``/``VPOS``/``WIDTH``/``HEIGHT`` rectangle. Classes
     come from ``TAGREFS``: the ``LABEL`` of the ``LayoutTag``,
-    ``StructureTag`` or ``OtherTag`` it points to.
+    ``StructureTag`` or ``OtherTag`` it points to. A tag with
+    ``TYPE="ssu"`` names the element's SSU instead (as
+    :func:`~mote_error.write_alto` writes); these fill
+    :attr:`TextRegions.ssu_ids`.
 
     At ``level="region"``, ``Illustration`` and ``GraphicalElement`` blocks
     are read too, with empty text. Their class is their ``TAGREFS`` label,
@@ -678,7 +936,8 @@ def read_alto(
         page = 0
     if not 0 <= page < len(pages):
         raise ValueError(f"page={page} is out of range: this file holds {len(pages)} pages")
-    return _read_alto_page(pages[page], unit, _alto_tags(root), level, image_size, dpi, text_only)
+    return _read_alto_page(pages[page], unit, _alto_tags(root), level, image_size, dpi, text_only,
+                           ssu_tags=_alto_tags(root, ssu=True))
 
 
 def read_alto_pages(
@@ -698,10 +957,10 @@ def read_alto_pages(
     root, unit, pages = _alto_root(source)
     if image_sizes is not None and len(image_sizes) != len(pages):
         raise ValueError(f"got {len(image_sizes)} image_sizes for {len(pages)} pages")
-    tags = _alto_tags(root)
+    tags, ssu_tags = _alto_tags(root), _alto_tags(root, ssu=True)
     return [
         _read_alto_page(p, unit, tags, level, image_sizes[i] if image_sizes is not None else None, dpi,
-                        text_only)
+                        text_only, ssu_tags=ssu_tags)
         for i, p in enumerate(pages)
     ]
 
@@ -837,7 +1096,8 @@ def _read_mets_page(
         raise ValueError(f"{path} holds {len(pages)} <Page>s; METS pages must link one ALTO page each")
     elements: List[ET.Element] = []
     tags = _alto_tags(root)
-    regions = _read_alto_page(pages[0], unit, tags, level, image_size, dpi, text_only, elements)
+    regions = _read_alto_page(pages[0], unit, tags, level, image_size, dpi, text_only, elements,
+                              ssu_tags=_alto_tags(root, ssu=True))
     if articles is None:
         return replace(regions, source_format="mets")
 
@@ -994,6 +1254,9 @@ _DCL_TOKENS = {"fcel", "ecel", "ched", "rhed", "corn", "srow", "lcel", "ucel", "
                "ldiv", "bdiv"}
 _DCL_PAYLOAD = {"src", "tabular", "checkbox", "hours", "minutes", "seconds", "msecs"}
 _DCL_WS = re.compile(r"([ \t\r\n]+)")
+# Namespace of mote_error's own elements in a DocLang <custom> (SSU ids), as the
+# spec recommends for shared documents
+MOTE_NS = "https://github.com/THE-3TC/mote_error/ns/1"
 
 
 def _dcl_head(el: ET.Element) -> Dict[str, ET.Element]:
@@ -1092,10 +1355,21 @@ def _dcl_regions(
             elif cname in _DCL_SEMANTIC or cname == "ldiv":
                 visit(c, in_region or is_region, in_table or (is_region and name in ("table", "index")))
 
-    for el in body:
-        if _local(el.tag) in _DCL_SEMANTIC:
-            visit(el, False, False)
-    return found, orphans
+    # Each region's reading-order group: its top-level <group>, else the run of
+    # ungrouped elements it is in
+    keys: List[Tuple[str, int]] = []
+    groups_seen = 0
+    for k, el in enumerate(body):
+        if _local(el.tag) not in _DCL_SEMANTIC:
+            continue
+        before = len(found)
+        visit(el, False, False)
+        if _local(el.tag) == "group":
+            keys += [("group", k)] * (len(found) - before)
+            groups_seen += 1
+        else:
+            keys += [("run", groups_seen)] * (len(found) - before)
+    return found, orphans, keys
 
 
 def _dcl_load(source: Union[str, Path]) -> Tuple[ET.Element, Dict[int, Tuple[int, int]]]:
@@ -1154,21 +1428,28 @@ def _read_dcl_page(
     image_size: Optional[ImageSize],
     text_only: bool = False,
 ) -> TextRegions:
-    found, orphans = _dcl_regions(body, default_res, text_only)
+    found, orphans, keys = _dcl_regions(body, default_res, text_only)
     if orphans:
         warnings.warn(f"{orphans} DocLang elements have text but no location and were skipped",
                       UserWarning, stacklevel=3)
     exclude = {id(el) for el, _ in found}
     w, h = frame
-    polys, texts, labels, attrs, is_text = [], [], [], [], []
+    polys, texts, labels, attrs, is_text, ssu = [], [], [], [], [], []
     for el, (x0, y0, x1, y1) in found:
         polys.append(np.array([[x0 * w, y0 * h], [x1 * w, y0 * h], [x1 * w, y1 * h], [x0 * w, y1 * h]],
                               dtype=np.float64))
         name = _local(el.tag)
         texts.append("" if name == "picture" else _dcl_text(el, exclude - {id(el)}))
-        is_text.append(name != "picture")
-        labels.append(name)
+        # A table with no cells is a frame whose content is unknown: not text, like a picture
+        is_text.append(name != "picture" and not (name in ("table", "index") and not texts[-1]))
         head = _dcl_head(el)
+        label = head["label"].get("value", "undefined") if "label" in head else "undefined"
+        # A <label> is the element's subclass, except on <code>, where it names the language
+        labels.append(label if label != "undefined" and name != "code" else name)
+        custom = head.get("custom")
+        ssu_el = None if custom is None else next(
+            (c for c in custom if c.tag == f"{{{MOTE_NS}}}ssu" and c.get("value") is not None), None)
+        ssu.append(None if ssu_el is None else ssu_el.get("value"))
         a = {"element": name, **el.attrib}
         for key, attr in (("label", "value"), ("layer", "value"), ("thread", "thread_id"), ("xref", "thread_id")):
             if key in head and head[key].get(attr) is not None:
@@ -1178,8 +1459,18 @@ def _read_dcl_page(
     return TextRegions(
         polygons=polys, texts=texts, image_size=size, ids=[None] * len(polys),
         labels=labels, attributes=attrs, level="region",
-        reading_order=[list(range(len(polys)))], source_format="doclang", is_text=is_text,
+        reading_order=[idx for idx in _group_by(keys).values()] if polys else [[]],
+        source_format="doclang", is_text=is_text,
+        ssu_ids=ssu if any(v is not None for v in ssu) else None,
     )
+
+
+def _group_by(keys: List[Hashable]) -> Dict[Hashable, List[int]]:
+    """Indices grouped by key, in order of first appearance."""
+    out: Dict[Hashable, List[int]] = {}
+    for i, k in enumerate(keys):
+        out.setdefault(k, []).append(i)
+    return out
 
 
 def _dcl_frame(
@@ -1211,15 +1502,22 @@ def read_doclang(
 
     Every semantic element with a ``<location>`` box is a region: a
     ``text``, ``heading``, ``caption``, ``list`` item, ``table``,
-    ``formula``, ``page_footer`` and so on. Its class is its element name
-    and its text follows DocLang's whitespace rules, without the text of
+    ``formula``, ``page_footer`` and so on. Its class is its ``<label>``
+    (the element's subclass) when it has one, else its element name; a
+    ``<code>`` label names the language, so code is always ``code``. Its
+    text follows DocLang's whitespace rules, without the text of
     regions nested in it (a located sub-list item is a region of its own).
-    A ``table`` is one region, cells included. A ``picture`` is a region
+    A ``table`` is one region, cells included; one with no cells is a frame
+    whose content is unknown, read as non-text. A ``picture`` is a region
     with empty text (its ``class``, e.g. ``chart``, is in
     :meth:`TextRegions.attribute`); its captions are regions of their own.
     Elements with text but no location are skipped, with a warning.
 
     The reading order is the document order, as DocLang defines it. Each
+    top-level ``<group>`` is a reading-order group, as is each run of
+    elements between groups, so no SSU crosses a group. SSU ids written
+    by :func:`~mote_error.write_doclang` (``<custom><mote:ssu
+    value="X"/></custom>``) fill :attr:`TextRegions.ssu_ids`. Each
     region's ``thread_id`` (fragments of one component split across columns
     or pages), ``layer`` and ``label`` are in :meth:`TextRegions.attribute`;
     they do not join SSUs, so :func:`~mote_error.tag_ssus` still splits a

@@ -30,6 +30,7 @@ from .readers import (
     TextRegions,
 )
 from .tagging import tag_ssus
+from .writers import write_alto, write_doclang, write_page_xml
 from .types import CPEResult, MaskInstance
 from .dataset import load_limerick_example, reconstruct_text
 
@@ -48,6 +49,9 @@ __all__ = [
     "read_doclang_pages",
     "read_page_xml",
     "tag_ssus",
+    "write_page_xml",
+    "write_alto",
+    "write_doclang",
     "TextRegions",
     "MOTeResult",
     "CPEResult",

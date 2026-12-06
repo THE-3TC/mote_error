@@ -1,0 +1,525 @@
+"""Write :class:`~mote_error.TextRegions` as PAGE XML, ALTO XML or DocLang.
+
+Results kept in a DataFrame (after OCR, layout analysis or SSU tagging) can be
+distributed in a standard format::
+
+    for name, page in TextRegions.pages_from_dataframe(df).items():
+        write_page_xml(page, f"page/{Path(name).stem}.xml", image_filename=name)
+
+Any reader's output can be written too, which converts between formats. The
+files validate against the official schemas (PAGE 2019-07-15, ALTO 4.4), and
+the readers read back the same regions, texts, classes, SSUs and reading
+order.
+
+SSUs, which neither format has a field for, are written as the readers expect
+them:
+
+- PAGE: ``<Labels><Label type="ssu" value="X"/></Labels>`` on each region,
+  PAGE's own place for semantic labels.
+- ALTO: a ``StructureTag`` with ``TYPE="ssu"`` and ``LABEL="X"``, referenced
+  from each block's ``TAGREFS``.
+"""
+
+from __future__ import annotations
+
+import re
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, Hashable, List, Optional, Sequence, Union
+
+import numpy as np
+
+from mote_error.inputs import _check_image_size
+from mote_error.readers import MOTE_NS, _ALTO_NON_TEXT, _PAGE_NON_TEXT, TextRegions, _rectangle
+
+PAGE_NS = "http://schema.primaresearch.org/PAGE/gts/pagecontent/2019-07-15"
+ALTO_NS = "http://www.loc.gov/standards/alto/ns-v4#"
+_XSI = "http://www.w3.org/2001/XMLSchema-instance"
+
+# TextRegion types the PAGE schema allows; any other class is written as type="other"
+# with the class in custom="structure {type:...}", where read_page_xml finds it.
+_PAGE_TEXT_TYPES = {
+    "paragraph", "heading", "caption", "header", "footer", "page-number", "drop-capital", "credit",
+    "floating", "signature-mark", "catch-word", "marginalia", "footnote", "footnote-continued",
+    "endnote", "TOC-entry", "list-label", "other", "front-cover", "back-cover",
+}
+_PAGE_KIND_ELEMENT = {kind: element for element, kind in _PAGE_NON_TEXT.items()}
+_NCNAME = re.compile(r"^[A-Za-z_][\w.\-]*$")
+_CUSTOM_UNSAFE = re.compile(r"[{};:]")
+
+
+# ---------------------------------------------------------------------------
+# Shared
+# ---------------------------------------------------------------------------
+
+
+def _ssu_list(regions: TextRegions, ssu_ids: Optional[Sequence[Optional[Hashable]]]) -> List[Optional[str]]:
+    ssu = list(ssu_ids) if ssu_ids is not None else regions.ssu_ids
+    if ssu is None:
+        return [None] * len(regions)
+    if len(ssu) != len(regions):
+        raise ValueError(f"got {len(ssu)} ssu_ids for {len(regions)} regions")
+    return [None if v is None else str(v) for v in ssu]
+
+
+def _unique_ids(regions: TextRegions, prefix: str) -> List[str]:
+    """The regions' own ids where they are valid, unique XML ids; generated ones otherwise."""
+    out: List[str] = []
+    seen = set()
+    for i, rid in enumerate(regions.ids):
+        if rid is None or not _NCNAME.match(rid) or rid in seen:
+            rid = f"{prefix}{i + 1}"
+            while rid in seen:
+                rid += "_"
+        seen.add(rid)
+        out.append(rid)
+    return out
+
+
+def _flat_order(regions: TextRegions) -> List[int]:
+    """Region indices in reading order: the groups first, then any region in none."""
+    order: Dict[int, None] = {}
+    for group in regions.reading_order or []:
+        order.update(dict.fromkeys(group))
+    order.update(dict.fromkeys(range(len(regions))))
+    return list(order)
+
+
+def _image_size(regions: TextRegions):
+    if regions.image_size is None:
+        raise ValueError("these regions have no image_size, which PAGE and ALTO require")
+    return _check_image_size(regions.image_size)
+
+
+def _confidence(attrs: Dict[str, str]) -> Optional[float]:
+    try:
+        c = float(attrs["confidence"])
+    except (KeyError, ValueError):
+        return None
+    return c if 0.0 <= c <= 1.0 else None
+
+
+def _finish(root: ET.Element, path: Union[str, Path, None]) -> str:
+    ET.indent(root, space="  ")
+    xml = ET.tostring(root, encoding="unicode", xml_declaration=False)
+    xml = '<?xml version="1.0" encoding="UTF-8"?>\n' + xml + "\n"
+    if path is not None:
+        Path(path).write_text(xml, encoding="utf-8")
+    return xml
+
+
+# ---------------------------------------------------------------------------
+# PAGE XML
+# ---------------------------------------------------------------------------
+
+
+def _custom_value(value: str, what: str) -> str:
+    if _CUSTOM_UNSAFE.search(value):
+        raise ValueError(f"{what} {value!r} contains one of {{ }} ; : which a PAGE custom attribute "
+                         "cannot hold; rename it before writing")
+    return value
+
+
+def _page_points(poly: np.ndarray, size) -> str:
+    pts = np.clip(np.rint(poly), 0, [size[0], size[1]]).astype(int)
+    return " ".join(f"{x},{y}" for x, y in pts)
+
+
+def write_page_xml(
+    regions: TextRegions,
+    path: Union[str, Path, None] = None,
+    *,
+    ssu_ids: Optional[Sequence[Optional[Hashable]]] = None,
+    image_filename: Optional[str] = None,
+    creator: str = "mote_error",
+) -> str:
+    """Write regions as a PAGE XML file (schema 2019-07-15).
+
+    - Text regions become ``TextRegion``\\ s, with their text as a
+      ``TextEquiv``. A class the schema allows (``paragraph``,
+      ``heading``, ...) is the ``type``; any other is written as
+      ``type="other"`` with the class in ``custom="structure {type:...}"``.
+    - Non-text regions become the matching region (``image`` ->
+      ``ImageRegion``, ``table`` -> ``TableRegion``, ...), else an
+      ``ImageRegion`` with the class in ``custom``.
+    - SSUs go in each region's ``<Labels><Label type="ssu" value="X"/></Labels>``.
+    - The reading order is written as a ``<ReadingOrder>``: one
+      ``OrderedGroup`` per group of :attr:`TextRegions.reading_order`, or
+      one for all regions in their order.
+    - A ``confidence`` (from :meth:`TextRegions.from_dataframe`) between 0
+      and 1 becomes the ``Coords`` ``conf``.
+
+    Coordinates are rounded to whole pixels, as PAGE requires.
+
+    Args:
+        regions: The page. It needs an ``image_size``.
+        path: Where to write the file; None only returns the XML.
+        ssu_ids: The SSU of each region; defaults to ``regions.ssu_ids``.
+        image_filename: The page image's file name, recorded in the file;
+            defaults to ``path``'s name with ``.png``.
+        creator: Recorded as the file's ``Creator``.
+
+    Returns:
+        The XML as a string.
+    """
+    size = _image_size(regions)
+    ssu = _ssu_list(regions, ssu_ids)
+    ids = _unique_ids(regions, "r")
+    is_text = regions.is_text or [True] * len(regions)
+    labels = regions.labels or [None] * len(regions)
+    if image_filename is None:
+        image_filename = Path(path).with_suffix(".png").name if path is not None else "page.png"
+
+    ET.register_namespace("", PAGE_NS)
+    q = lambda tag: f"{{{PAGE_NS}}}{tag}"  # noqa: E731
+    root = ET.Element(q("PcGts"))
+    meta = ET.SubElement(root, q("Metadata"))
+    now = datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None).isoformat()
+    ET.SubElement(meta, q("Creator")).text = creator
+    ET.SubElement(meta, q("Created")).text = now
+    ET.SubElement(meta, q("LastChange")).text = now
+    page = ET.SubElement(root, q("Page"), imageFilename=image_filename,
+                         imageWidth=str(size[0]), imageHeight=str(size[1]))
+
+    # Reading order: each region in its first group only
+    groups: List[List[int]] = []
+    placed: set = set()
+    for group in (regions.reading_order if regions.reading_order is not None else [range(len(regions))]):
+        members = [i for i in group if i not in placed]
+        placed.update(members)
+        if members:
+            groups.append(members)
+    if groups:
+        ro = ET.SubElement(page, q("ReadingOrder"))
+        if len(groups) == 1:
+            parent = ET.SubElement(ro, q("OrderedGroup"), id="ro_1", caption="Regions reading order")
+            for k, i in enumerate(groups[0]):
+                ET.SubElement(parent, q("RegionRefIndexed"), index=str(k), regionRef=ids[i])
+        else:
+            top = ET.SubElement(ro, q("OrderedGroup"), id="ro_0", caption="Regions reading order")
+            for g, members in enumerate(groups):
+                sub = ET.SubElement(top, q("OrderedGroupIndexed"), id=f"ro_{g + 1}", index=str(g))
+                for k, i in enumerate(members):
+                    ET.SubElement(sub, q("RegionRefIndexed"), index=str(k), regionRef=ids[i])
+
+    for i in range(len(regions)):
+        label = labels[i]
+        custom: List[str] = []
+        attrs: Dict[str, str] = {"id": ids[i]}
+        if is_text[i]:
+            element = "TextRegion"
+            if label is not None:
+                if label in _PAGE_TEXT_TYPES:
+                    attrs["type"] = label
+                else:
+                    attrs["type"] = "other"
+                    custom.append(f"structure {{type:{_custom_value(label, 'class')};}}")
+        else:
+            element = _PAGE_KIND_ELEMENT.get(label or "", "ImageRegion")
+            if label is not None and label not in _PAGE_KIND_ELEMENT:
+                custom.append(f"structure {{type:{_custom_value(label, 'class')};}}")
+        if custom:
+            attrs["custom"] = " ".join(custom)
+        el = ET.SubElement(page, q(element), attrs)
+        coords = ET.SubElement(el, q("Coords"), points=_page_points(regions.polygons[i], size))
+        conf = _confidence(regions.attributes[i])
+        if conf is not None:
+            coords.set("conf", f"{conf:g}")
+        if ssu[i] is not None:  # after Coords, before TextEquiv, as the schema orders them
+            ET.SubElement(ET.SubElement(el, q("Labels")), q("Label"), type="ssu", value=ssu[i])
+        if is_text[i] and regions.texts[i]:
+            ET.SubElement(ET.SubElement(el, q("TextEquiv")), q("Unicode")).text = regions.texts[i]
+    return _finish(root, path)
+
+
+# ---------------------------------------------------------------------------
+# ALTO XML
+# ---------------------------------------------------------------------------
+
+
+def _num(v: float) -> str:
+    return f"{round(float(v), 2):g}"
+
+
+def write_alto(
+    regions: TextRegions,
+    path: Union[str, Path, None] = None,
+    *,
+    ssu_ids: Optional[Sequence[Optional[Hashable]]] = None,
+    image_filename: Optional[str] = None,
+    diplomatic_lines: bool = False,
+) -> str:
+    """Write regions as an ALTO XML file (version 4.4, in pixels).
+
+    - Text regions become ``TextBlock``\\ s, their text ``String``\\ s, one
+      per word, inside ``TextLine``\\ s. A region holds no line positions,
+      so the ``TextLine``\\ s are written without any: no geometry is made
+      up. By default a block's text is one ``TextLine``, since a newline in
+      it need not be a line on the page (most modern OCR text is not
+      diplomatic). With ``diplomatic_lines=True`` each line of the text
+      becomes its own ``TextLine``.
+    - Non-text regions become ``Illustration``\\ s
+      (``GraphicalElement`` for the class ``graphical_element``).
+    - Classes become ``LayoutTag``\\ s, and SSUs ``StructureTag``\\ s with
+      ``TYPE="ssu"``, both referenced from ``TAGREFS``.
+    - A region that is not a rectangle gets a ``<Shape><Polygon>`` as well
+      as its bounding box.
+
+    ALTO has no reading order beyond the order of its blocks, so regions are
+    written in reading order (:attr:`TextRegions.reading_order`'s groups,
+    then any region in none); the groups themselves are not kept.
+
+    Args:
+        regions: The page. It needs an ``image_size``.
+        path: Where to write the file; None only returns the XML.
+        ssu_ids: The SSU of each region; defaults to ``regions.ssu_ids``.
+        image_filename: The page image's file name, recorded in the file;
+            defaults to ``path``'s name with ``.png``.
+        diplomatic_lines: Whether newlines in the texts are the page's
+            lines. Reading the file back, each block's text then keeps its
+            newlines; otherwise they read as spaces. Either way
+            ``read_alto(..., level="line")`` finds no positioned lines.
+
+    Returns:
+        The XML as a string.
+    """
+    size = _image_size(regions)
+    ssu = _ssu_list(regions, ssu_ids)
+    ids = _unique_ids(regions, "block_")
+    is_text = regions.is_text or [True] * len(regions)
+    labels = regions.labels or [None] * len(regions)
+    if image_filename is None:
+        image_filename = Path(path).with_suffix(".png").name if path is not None else "page.png"
+
+    ET.register_namespace("", ALTO_NS)
+    ET.register_namespace("xsi", _XSI)
+    q = lambda tag: f"{{{ALTO_NS}}}{tag}"  # noqa: E731
+    root = ET.Element(q("alto"), {f"{{{_XSI}}}schemaLocation":
+                                  f"{ALTO_NS} http://www.loc.gov/standards/alto/v4/alto-4-4.xsd"})
+    desc = ET.SubElement(root, q("Description"))
+    ET.SubElement(desc, q("MeasurementUnit")).text = "pixel"
+    src = ET.SubElement(desc, q("sourceImageInformation"))
+    ET.SubElement(src, q("fileName")).text = image_filename
+
+    # Tags: one LayoutTag per class, one StructureTag per SSU
+    class_tags: Dict[str, str] = {}
+    ssu_tags: Dict[str, str] = {}
+    for i in range(len(regions)):
+        if labels[i] is not None and labels[i] not in class_tags:
+            class_tags[labels[i]] = f"tag_class_{len(class_tags) + 1}"
+        if ssu[i] is not None and ssu[i] not in ssu_tags:
+            ssu_tags[ssu[i]] = f"tag_ssu_{len(ssu_tags) + 1}"
+    if class_tags or ssu_tags:
+        tags = ET.SubElement(root, q("Tags"))
+        for label, tid in class_tags.items():
+            ET.SubElement(tags, q("LayoutTag"), ID=tid, LABEL=label)
+        for sid, tid in ssu_tags.items():
+            ET.SubElement(tags, q("StructureTag"), ID=tid, TYPE="ssu", LABEL=sid)
+
+    layout = ET.SubElement(root, q("Layout"))
+    page = ET.SubElement(layout, q("Page"), ID="page_1", PHYSICAL_IMG_NR="1",
+                         WIDTH=str(size[0]), HEIGHT=str(size[1]))
+    space = ET.SubElement(page, q("PrintSpace"), HPOS="0", VPOS="0",
+                          WIDTH=str(size[0]), HEIGHT=str(size[1]))
+    for i in _flat_order(regions):
+        poly = regions.polygons[i]
+        x0, y0 = poly.min(axis=0)
+        x1, y1 = poly.max(axis=0)
+        if is_text[i]:
+            element = "TextBlock"
+        else:
+            element = "GraphicalElement" if labels[i] == "graphical_element" else "Illustration"
+        attrs = {"ID": ids[i], "HPOS": _num(x0), "VPOS": _num(y0),
+                 "WIDTH": _num(x1 - x0), "HEIGHT": _num(y1 - y0)}
+        refs = [class_tags[labels[i]]] if labels[i] is not None else []
+        refs += [ssu_tags[ssu[i]]] if ssu[i] is not None else []
+        if refs:
+            attrs["TAGREFS"] = " ".join(refs)
+        el = ET.SubElement(space, q(element), attrs)
+        if _rectangle(poly) is None:
+            shape = ET.SubElement(el, q("Shape"))
+            ET.SubElement(shape, q("Polygon"), POINTS=" ".join(f"{_num(x)},{_num(y)}" for x, y in poly))
+        if not is_text[i]:
+            continue
+        text = regions.texts[i]
+        lines = [line.split() for line in text.split("\n")] if diplomatic_lines else [text.split()]
+        for k, words in enumerate(w for w in lines if w):
+            # No position: only the block's is known, and lines are not made up
+            line = ET.SubElement(el, q("TextLine"), ID=f"{ids[i]}_line_{k + 1}")
+            for j, word in enumerate(words):
+                if j:
+                    ET.SubElement(line, q("SP"))
+                ET.SubElement(line, q("String"), CONTENT=word)
+    return _finish(root, path)
+
+
+# ---------------------------------------------------------------------------
+# DocLang
+# ---------------------------------------------------------------------------
+
+DOCLANG_NS = "https://www.doclang.ai/ns/v0"
+DOCLANG_VERSION = "0.11"
+# Classes (lower-case, "-"/" " as "_") written as a DocLang element other than <text>
+_DOCLANG_ELEMENT = {
+    **dict.fromkeys(["heading", "title", "section_header", "subheading", "subtitle"], "heading"),
+    **dict.fromkeys(["page_header", "header", "running_head", "running_header"], "page_header"),
+    **dict.fromkeys(["page_footer", "footer", "page_number", "running_footer"], "page_footer"),
+    **dict.fromkeys(["footnote", "footnote_continued", "endnote"], "footnote"),
+    **dict.fromkeys(["formula", "equation", "maths", "math"], "formula"),
+    "code": "code",
+}
+_OPC_CT = "http://schemas.openxmlformats.org/package/2006/content-types"
+_OPC_RELS = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+
+def _norm_class(label: str) -> str:
+    return re.sub(r"[\s-]+", "_", label.strip().lower())
+
+
+def write_doclang(
+    pages: Union[TextRegions, Sequence[TextRegions]],
+    path: Union[str, Path, None] = None,
+    *,
+    ssu_ids: Optional[Sequence[Optional[Hashable]]] = None,
+) -> str:
+    """Write regions as a DocLang document (spec 0.11), one or several pages.
+
+    - Each text region becomes a DocLang element chosen from its class:
+      ``heading``, ``page_header``, ``page_footer``, ``footnote``,
+      ``formula`` or ``code`` for the matching classes (``title``,
+      ``header``, ``footer``, ``page-number``, ...), ``text`` otherwise.
+      Its class is kept as the element's ``<label>`` when it differs from
+      the element name, so ``read_doclang`` gives the same classes back.
+    - Non-text regions become ``<picture>``\\ s (``class="chart"`` for
+      charts), except table frames, which become empty ``<table>``\\ s: a
+      region's cells are not known, so none are written.
+    - Locations are whole pixels: ``<default_resolution>`` is the first
+      page's size, and pages of another size get a ``<page_size>`` in the
+      head and a ``resolution`` on each location. DocLang has boxes only,
+      so polygons become their bounding boxes.
+    - A page with several reading-order groups (METS articles, PAGE
+      ``OrderedGroup``\\ s) has each group in a ``<group>``.
+    - SSUs go in each element's ``<custom>``, as
+      ``<mote:ssu value="X"/>`` in mote_error's own namespace, as the spec
+      recommends for shared vocabularies.
+
+    Texts are written exactly. One whose whitespace DocLang would collapse
+    (newlines, repeated spaces) goes in ``<content>``, which keeps it
+    literally; this claims nothing about lines on the page, which DocLang
+    does not record.
+
+    Args:
+        pages: One page, or a list of pages separated by ``<page_break/>``.
+            Each needs an ``image_size``.
+        path: Where to write: a ``.dclx`` path writes a DocLang archive,
+            any other a plain DocLang file. None only returns the XML.
+        ssu_ids: The SSU of each region, for a single page; defaults to
+            each page's ``ssu_ids``.
+
+    Returns:
+        The DocLang XML as a string.
+    """
+    pages = [pages] if isinstance(pages, TextRegions) else list(pages)
+    if not pages:
+        raise ValueError("no pages to write")
+    if ssu_ids is not None and len(pages) > 1:
+        raise ValueError("ssu_ids is for a single page; give each page its own ssu_ids instead")
+    sizes = [_image_size(p) for p in pages]
+
+    ET.register_namespace("", DOCLANG_NS)
+    ET.register_namespace("mote", MOTE_NS)
+    q = lambda tag: f"{{{DOCLANG_NS}}}{tag}"  # noqa: E731
+    root = ET.Element(q("doclang"), version=DOCLANG_VERSION)
+    head = ET.SubElement(root, q("head"))
+    ET.SubElement(head, q("default_resolution"), width=str(sizes[0][0]), height=str(sizes[0][1]))
+    for n, size in enumerate(sizes, start=1):
+        if size != sizes[0]:
+            ET.SubElement(head, q("page_size"), page_no=str(n), width=str(size[0]), height=str(size[1]))
+
+    for n, regions in enumerate(pages):
+        if n:
+            ET.SubElement(root, q("page_break"))
+        size = sizes[n]
+        own_resolution = size != sizes[0]  # this page's locations state their own resolution
+        ssu = _ssu_list(regions, ssu_ids if n == 0 else None)
+        is_text = regions.is_text or [True] * len(regions)
+        labels = regions.labels or [None] * len(regions)
+
+        # Containers: a <group> per reading-order group when there are several
+        groups = [g for g in (regions.reading_order or []) if g]
+        parent_of: Dict[int, ET.Element] = {}
+        order = _flat_order(regions)
+        group_els: Dict[int, ET.Element] = {}
+        if len(groups) > 1:
+            placed: set = set()
+            for g, members in enumerate(groups):
+                for i in members:
+                    if i not in placed:
+                        placed.add(i)
+                        parent_of[i] = group_els.setdefault(g, ET.Element(q("group")))
+        opened: set = set()
+        for i in order:
+            parent = parent_of.get(i, root)
+            if parent is not root and id(parent) not in opened:
+                root.append(parent)
+                opened.add(id(parent))
+            label = labels[i]
+            norm = _norm_class(label) if label is not None else None
+            text = regions.texts[i]
+            if not is_text[i]:
+                element = "table" if norm == "table" else "picture"
+                attrs = {"class": "chart"} if norm == "chart" else {}
+            else:
+                element = _DOCLANG_ELEMENT.get(norm, "text") if norm is not None else "text"
+                attrs = {}
+            el = ET.SubElement(parent, q(element), attrs)
+            if label is not None and label != element:
+                ET.SubElement(el, q("label"), value=label)
+            poly = regions.polygons[i]
+            x0, y0 = poly.min(axis=0)
+            x1, y1 = poly.max(axis=0)
+            for k, v in enumerate((x0, y0, x1, y1)):
+                bound = size[k % 2]
+                loc = {"value": str(int(min(max(round(float(v)), 0), bound - 1)))}
+                if own_resolution:
+                    loc["resolution"] = str(bound)
+                ET.SubElement(el, q("location"), loc)
+            if ssu[i] is not None:
+                ET.SubElement(ET.SubElement(el, q("custom")), f"{{{MOTE_NS}}}ssu", value=ssu[i])
+            if is_text[i] and text:  # body text after the head
+                if " ".join(text.split()) == text:  # DocLang's whitespace rules leave it as it is
+                    depth = 1 if parent is root else 2
+                    el[-1].tail = f"\n{'  ' * (depth + 1)}{text}\n{'  ' * depth}"
+                else:  # newlines or repeated spaces: <content> keeps them literally
+                    ET.SubElement(el, q("content")).text = text
+
+    ET.indent(root, space="  ")
+    xml = '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+    if path is not None:
+        path = Path(path)
+        if path.suffix.lower() == ".dclx":
+            _write_dclx(path, xml)
+        else:
+            path.write_text(xml, encoding="utf-8")
+    return xml
+
+
+def _write_dclx(path: Path, xml: str) -> None:
+    """A DocLang archive holding just the document, as the reference toolkit packs one."""
+    import zipfile
+
+    types = (f'<?xml version="1.0" encoding="UTF-8"?>\n<Types xmlns="{_OPC_CT}">\n'
+             '  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n'
+             '  <Override PartName="/document.xml" ContentType="application/vnd.doclang.document+xml"/>\n'
+             "</Types>\n")
+    rels = (f'<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="{_OPC_RELS}">\n'
+            '  <Relationship Id="rId1" Type="http://doclang.ai/ns/package/2026/relationships/document" '
+            'Target="document.xml"/>\n</Relationships>\n')
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", types)
+        z.writestr("_rels/.rels", rels)
+        z.writestr("document.xml", xml)
+
+
+__all__ = ["write_page_xml", "write_alto", "write_doclang"]

@@ -167,11 +167,32 @@ print(cev(gt.texts, ocr.texts, preds=preds))
 
 Classes are only ever the ones the file states: the PAGE `type` of each `TextRegion`, or for ALTO the `LABEL` of the tag an element's `TAGREFS` points to. Only whether two classes are equal matters, so any vocabulary works. A file without classes raises an error rather than having them guessed.
 
-SSU ids already in a file are read directly: `page.custom("structure", "id")` for PAGE `custom` attributes (`structure {type:ssu; id:3;}`), or `page.attribute("SSU")` for any XML attribute. Any labels work as `ssu_ids`; regions sharing a label share an SSU.
+SSU ids already in a file are read into `page.ssu_ids` when they use the conventions the writers use (PAGE `<Labels><Label type="ssu" value="3"/></Labels>`, ALTO tags with `TYPE="ssu"`), and `to_ground_truth()` uses them by default. Others can be read by hand: `page.custom("structure", "id")` for PAGE `custom` attributes, or `page.attribute("SSU")` for any XML attribute. Any labels work as `ssu_ids`; regions sharing a label share an SSU.
 
 **Ground truth needs SSU ids.** An SSU groups the regions whose text belongs together, such as a headline and its article. If your annotations have no SSU field, each region is treated as its own SSU and you get a warning. MOTe still works, but a prediction spanning two regions that belong together counts as Trespass. Pass `ssu_ids="per_region"` to make that choice explicit and silence the warning.
 
 Predictions made at a different resolution from the ground truth are rescaled automatically, as long as the converter knows their image size. The Ultralytics, YOLO, COCO and mask converters record it; for `from_boxes`, pass `image_size` when it differs from the ground truth.
+
+### DataFrames, and writing PAGE, ALTO and DocLang
+
+Results often end up in a pandas DataFrame, one row per region. `TextRegions.from_dataframe(df)` reads one page from it and `TextRegions.pages_from_dataframe(df)` reads every page, as `{filename: TextRegions}`. `page.to_dataframe()` goes the other way, for any page from any reader. The standard columns are `filename`, `image_width`, `image_height`, `id`, `x`, `y`, `width`, `height` or `polygon_points` (`"x,y x,y ..."`), `text`, `class`, `ssu_id`, `is_text` and `confidence`. Only the geometry and the image size are required; other names map in with `columns=`:
+
+```python
+from mote_error import TextRegions, write_page_xml, write_alto
+
+pages = TextRegions.pages_from_dataframe(df, columns={"text": "gt_text"})
+for name, page in pages.items():
+    write_page_xml(page, f"page/{Path(name).stem}.xml", image_filename=name)
+    write_alto(page, f"alto/{Path(name).stem}.xml", image_filename=name)
+
+write_doclang(list(pages.values()), "collection.dclx")   # all pages in one DocLang archive
+```
+
+`write_page_xml` (PAGE 2019), `write_alto` (ALTO 4.4) and `write_doclang` (DocLang 0.11, a `.dclg` file or a `.dclx` archive) write files that validate against the official schemas and read back to the same regions, texts, classes and SSUs. Any reader's output can be written, so they also convert between formats. Neither format has a field for SSUs, so they are written as the readers expect them: PAGE's own semantic labels (`<Labels><Label type="ssu" value="X"/></Labels>` on each region), ALTO `StructureTag`s with `TYPE="ssu"` referenced from `TAGREFS`, and DocLang `<custom><mote:ssu value="X"/></custom>` in mote_error's own namespace. A file read with SSUs keeps them in `page.ssu_ids`, which `to_ground_truth()` uses by default.
+
+Classes outside PAGE's fixed list of `TextRegion` types are written as `type="other"` with the class in `custom`. ALTO has no reading order beyond block order, so blocks are written in reading order. ALTO keeps text in `TextLine`s, but a region holds no line positions, so the writer gives its lines none rather than making them up. A newline in OCR text need not be a line on the page (most modern OCR is not diplomatic), so by default each block's text is one `TextLine` and newlines read back as spaces; pass `diplomatic_lines=True` when your newlines are the page's lines. PAGE keeps the text whole, newlines included, in each region's `TextEquiv`. DocLang has no lines either; a text whose newlines or repeated spaces DocLang would collapse is written in `<content>`, which keeps it exactly.
+
+In DocLang each region becomes the element its class names (`heading`, `page_header`, `page_footer`, `footnote`, `formula`, `code`, else `text`), with the class kept as its `<label>`; images become `<picture>`s and table frames empty `<table>`s, as no cells are known. Coordinates are whole pixels, and polygons become their bounding boxes, as DocLang has boxes only. Regions are written in reading order, with each reading-order group (METS articles, say) in a `<group>`.
 
 ## The MOTe error
 

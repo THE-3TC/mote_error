@@ -40,11 +40,18 @@ the rest when people ask.
       are kept as attributes but do not join SSUs.
 - [x] Non-text regions (images, graphics, tables' frames) read by default in
       every reader, each its own SSU; `text_only=True` for the old behaviour.
+- [x] DataFrame converters (`TextRegions.from_dataframe`, `pages_from_dataframe`,
+      `to_dataframe`) and writers (`write_page_xml`, `write_alto`), validated
+      against the official schemas, SSUs included; readers fill `ssu_ids`.
+- [x] DocLang writer (`write_doclang`, `.dclg` and `.dclx`), validated against
+      the DocLang project's 0.11 XSD.
 - [ ] Docs site, organised by what data you have (regions only, or character
       positions too).
 
 ## Later
 
+- [ ] Line-level DataFrames (one row per line, with its block): write real,
+      positioned `TextLine`s in PAGE and ALTO.
 - [ ] Check `read_doclang` against real DocLang output (spec v0.11 is pre-1.0
       and may change). Tested only on synthetic files so far.
 - [ ] Check `read_mets` against a real METS/ALTO issue (Europeana Newspapers,
@@ -60,6 +67,4 @@ the rest when people ask.
 - [ ] MOTe for natural scenes: `GroundTruth.from_coco_panoptic` and a docs page.
       Keep `GroundTruth` free of document-only fields so this stays a converter
       addition.
-- [ ] Writing SSU ids back into PAGE / ALTO files, for review in Transkribus
-      or eScriptorium.
 - [ ] Recipes for OCR engines (Tesseract, EasyOCR) as docs examples, not code.
