@@ -30,6 +30,12 @@ ignores them is not the page's layout. Each has empty text and is always its
 own SSU. Separators and noise are not read: they are not content. Pass
 ``text_only=True`` for text regions alone.
 
+A table is one region, and so one SSU, whatever its cells: its box is the
+table's and its text is the table as CSV, a merged cell's text in its first
+position. :attr:`TextRegions.is_table` marks tables. The cell structure is
+read only to lay out that text; for table structure itself, use the
+format's own tools.
+
 Ground truth needs SSU ids. Files that state them in the conventions the
 writers use (PAGE ``<Label type="ssu">``, ALTO tags with ``TYPE="ssu"``)
 fill :attr:`TextRegions.ssu_ids`. Others can be read by hand
@@ -40,6 +46,7 @@ order with :func:`~mote_error.tag_ssus`.
 
 from __future__ import annotations
 
+import csv
 import io
 import re
 import warnings
@@ -50,6 +57,7 @@ from pathlib import Path
 from typing import Any, Dict, Hashable, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+
 
 from mote_error.inputs import (
     GroundTruth,
@@ -101,6 +109,10 @@ class TextRegions:
             ``TAGREFS`` tag with ``TYPE="ssu"``, or a dataframe's ``ssu_id``
             column. :meth:`to_ground_truth` uses them
             by default. None when the source states none.
+        is_table: Whether each region is a table (a PAGE ``TableRegion``, a
+            DocLang ``<table>``, a dataframe's ``is_table``). A table's text
+            is the table as CSV, and it is always its own SSU. None when no
+            region is a table.
     """
 
     polygons: List[Polygon]
@@ -114,6 +126,7 @@ class TextRegions:
     source_format: str = "page"
     is_text: Optional[List[bool]] = None
     ssu_ids: Optional[List[Optional[Hashable]]] = None
+    is_table: Optional[List[bool]] = None
 
     def __len__(self) -> int:
         return len(self.texts)
@@ -246,6 +259,8 @@ class TextRegions:
         ``is_text``                          False for images, graphics, ...
                                              (or use ``non_text_classes``)
         ``confidence``                       a prediction score
+        ``is_table``                         True for tables, whose text is
+                                             the table as CSV
         ===================================  =========================================
 
         Rows are taken in reading order. :meth:`to_dataframe` writes the same
@@ -300,6 +315,7 @@ class TextRegions:
             return [None if _missing(v) else v for v in df[col[name]].tolist()]
 
         texts = [str(t) if t is not None else "" for t in column("text")]
+        is_table = [bool(v) for v in column("is_table")]
         labels: Optional[List[Optional[str]]] = [str(l) if l is not None else None for l in column("class")]
         if all(l is None for l in labels):  # type: ignore[union-attr]
             labels = None
@@ -315,6 +331,7 @@ class TextRegions:
             labels=labels, attributes=attrs, level="region", reading_order=None,
             source_format="dataframe", is_text=is_text,
             ssu_ids=ssu if any(v is not None for v in ssu) else None,
+            is_table=is_table if any(is_table) else None,
         )
 
     @classmethod
@@ -381,6 +398,7 @@ class TextRegions:
                 "ssu_id": ssu[i] if ssu is not None else None,
                 "is_text": self.is_text[i] if self.is_text is not None else True,
                 "confidence": _to_float(self.attributes[i].get("confidence")),
+                "is_table": self.is_table[i] if self.is_table is not None else False,
             })
         return pd.DataFrame(rows, columns=(["filename"] if filename is not None else []) + _DF_COLUMNS[1:])
 
@@ -410,7 +428,7 @@ def _label_ids(labels: List[Optional[Hashable]], n: int) -> List[int]:
 
 
 _DF_COLUMNS = ["filename", "image_width", "image_height", "id", "x", "y", "width", "height",
-               "polygon_points", "text", "class", "ssu_id", "is_text", "confidence"]
+               "polygon_points", "text", "class", "ssu_id", "is_text", "is_table", "confidence"]
 
 
 def _df_columns(df: Any, columns: Optional[Dict[str, str]]) -> Dict[str, Optional[str]]:
@@ -537,7 +555,8 @@ _PAGE_NON_TEXT = {
     "UnknownRegion": "unknown", "CustomRegion": "custom",
 }
 # Each element's text comes from its children when they have any, joined with this
-_PAGE_CHILD = {"TextRegion": ("TextLine", "\n"), "TextLine": ("Word", " "), "Word": ("Glyph", "")}
+_PAGE_CHILD = {"TextRegion": ("TextLine", "\n"), "TableCell": ("TextLine", "\n"),
+               "TextLine": ("Word", " "), "Word": ("Glyph", "")}
 
 
 def _page_points(el: ET.Element) -> Optional[Polygon]:
@@ -626,6 +645,57 @@ def _page_ssu(el: ET.Element) -> Optional[str]:
     return None
 
 
+def _csv(cells: List[Tuple[int, int, int, int, str]]) -> Optional[str]:
+    """Cells ``(row, col, row_span, col_span, text)`` as CSV, a merged cell's text in its
+    first position; "" when every cell is empty, None when cells overlap."""
+    taken: set = set()
+    for r, c, rs, cs, _ in cells:
+        span = {(r + i, c + j) for i in range(rs) for j in range(cs)}
+        if span & taken:
+            return None
+        taken |= span
+    if not any(t for *_, t in cells):
+        return ""
+    grid = [[""] * max(c + cs for _, c, _, cs, _ in cells) for _ in range(max(r + rs for r, _, rs, _, _ in cells))]
+    for r, c, _, _, t in cells:
+        grid[r][c] = t
+    out = io.StringIO()
+    csv.writer(out, lineterminator="\n").writerows(grid)
+    return out.getvalue().rstrip("\n")
+
+
+def _page_table(el: ET.Element, reading: Union[str, int]) -> str:
+    """A ``TableRegion``'s text: its cells as CSV.
+
+    Cells are its ``TextRegion``\\ s with a ``<Roles><TableCellRole>``
+    (PAGE 2019), or Transkribus ``TableCell``\\ s (``row``, ``col``,
+    ``rowSpan``, ``colSpan``). If any cell has no position, the layout is
+    unknown: the text is the cells' texts, one per line.
+    """
+    cells: List[Tuple[int, int, int, int, str]] = []
+    plain: List[str] = []
+    known = True
+    for c in el:
+        name = _local(c.tag)
+        if name not in ("TextRegion", "TableCell"):
+            continue
+        text = _page_text(c, reading)
+        plain.append(text)
+        if name == "TableCell":
+            pos = (c.get("row"), c.get("col"), c.get("rowSpan"), c.get("colSpan"))
+        else:
+            roles = _child(c, "Roles")
+            role = _child(roles, "TableCellRole") if roles is not None else None
+            pos = (None,) * 4 if role is None else (role.get("rowIndex"), role.get("columnIndex"),
+                                                   role.get("rowSpan"), role.get("colSpan"))
+        if pos[0] is None or pos[1] is None:
+            known = False
+            continue
+        cells.append((int(pos[0]), int(pos[1]), int(pos[2] or 1), int(pos[3] or 1), text))
+    table = _csv(cells) if plain and known else None
+    return table if table is not None else "\n".join(t for t in plain if t)
+
+
 def read_page_xml(
     source: Union[str, Path],
     *,
@@ -647,9 +717,10 @@ def read_page_xml(
     adverts and unknown regions. Their class is the region kind
     (``"image"``, ``"table"``, ...; the file's ``type`` subtype stays in
     :meth:`TextRegions.attribute`), and their text is empty unless they have
-    a ``TextEquiv``. Separators and noise are not read. A region holding
-    other regions (a ``TableRegion`` of ``TextRegion`` cells) gives way to
-    them, so no area counts twice.
+    a ``TextEquiv``. Separators and noise are not read. A ``TableRegion``
+    is one region, its text its cells as CSV (see
+    :attr:`TextRegions.is_table`); any other region holding regions gives
+    way to them, so no area counts twice.
 
     Args:
         source: Path to the file, or its contents as a string.
@@ -680,27 +751,36 @@ def read_page_xml(
 
     is_region = level == "region"
     names = {_PAGE_ELEMENT[level]}
-    if is_region and not text_only:
-        names |= set(_PAGE_NON_TEXT)
+    if is_region:  # tables even when text_only: a table of text is text
+        names |= set(_PAGE_NON_TEXT) if not text_only else {"TableRegion"}
     elements = [e for e in page.iter() if _local(e.tag) in names]
-    if is_region:  # nested regions would count their area twice: keep the innermost
-        elements = [e for e in elements
-                    if not any(_local(d.tag) in names for d in e.iter() if d is not e)]
+    if is_region:
+        # A table is one region, its contents its cells; other nested regions would count
+        # their area twice, so the innermost is kept
+        inside = {id(d) for e in elements if _local(e.tag) == "TableRegion" for d in e.iter() if d is not e}
+        elements = [e for e in elements if id(e) not in inside and (
+            _local(e.tag) == "TableRegion" or not any(_local(d.tag) in names for d in e.iter() if d is not e))]
 
-    polys, texts, ids, labels, attrs, is_text, ssu = [], [], [], [], [], [], []
+    polys, texts, ids, labels, attrs, is_text, ssu, tables = [], [], [], [], [], [], [], []
     skipped: Dict[str, int] = {}
     for el in elements:
+        name = _local(el.tag)
+        text = _page_table(el, reading) if name == "TableRegion" else None
+        text_el = name not in _PAGE_NON_TEXT or bool(text)
+        if text_only and not text_el:
+            continue
         poly = _page_points(el)
         if poly is None:
-            skipped[_local(el.tag)] = skipped.get(_local(el.tag), 0) + 1
+            skipped[name] = skipped.get(name, 0) + 1
             continue
-        name = _local(el.tag)
-        text_el = name not in _PAGE_NON_TEXT
         polys.append(poly)
-        texts.append(_page_text(el, reading) if text_el else _text_equiv(el, reading))
+        tables.append(name == "TableRegion")
+        if text is None:
+            text = _page_text(el, reading) if name not in _PAGE_NON_TEXT else _text_equiv(el, reading)
+        texts.append(text)
         ids.append(el.get("id"))
         structure, ssu_id = _page_structure(el), _page_ssu(el)
-        if text_el:
+        if name not in _PAGE_NON_TEXT:
             typ = el.get("type")
             labels.append(typ if typ and typ != "other" else (structure or typ))
         else:
@@ -725,6 +805,7 @@ def read_page_xml(
         reading_order=_page_reading_order(page, ids) if is_region else None,
         source_format="page", is_text=is_text,
         ssu_ids=ssu if any(v is not None for v in ssu) else None,
+        is_table=tables if any(tables) else None,
     )
 
 
@@ -1275,8 +1356,21 @@ def _dcl_head(el: ET.Element) -> Dict[str, ET.Element]:
 
 
 def _dcl_box(el: ET.Element, default_res: Tuple[int, int]) -> Optional[Tuple[float, float, float, float]]:
-    """The element's location as normalised x0, y0, x1, y1 in [0, 1], or None."""
-    locs = [c for c in el if _local(c.tag) == "location"]
+    """The element's location as normalised x0, y0, x1, y1 in [0, 1], or None.
+
+    Only its head's locations count: those of a table's cells come after.
+    """
+    locs = []
+    for c in el:
+        name = _local(c.tag)
+        if name not in _DCL_HEAD:
+            break
+        if name == "location":
+            locs.append(c)
+    return _dcl_locs(locs, default_res)
+
+
+def _dcl_locs(locs: List[ET.Element], default_res: Tuple[int, int]) -> Optional[Tuple[float, float, float, float]]:
     if len(locs) != 4:
         return None
     out = []
@@ -1334,6 +1428,50 @@ def _dcl_text(el: ET.Element, exclude: set) -> str:
 
     gather(el)
     return _dcl_collapse(tokens)
+
+
+# OTSL cell tokens that start a cell; the others continue a merged cell
+_OTSL_START = {"fcel", "ecel", "ched", "rhed", "corn", "srow"}
+_OTSL_MERGE = {"lcel", "ucel", "xcel"}
+
+
+def _dcl_table(el: ET.Element) -> Optional[str]:
+    """A ``<table>`` (or ``<index>``)'s cells, from its OTSL tokens, as CSV; None if it has none.
+
+    A table nested in a cell is part of that cell's text.
+    """
+    rows: List[List[Tuple[str, List[Tuple[bool, str]]]]] = [[]]
+    tokens: Optional[List[Tuple[bool, str]]] = None
+    for c in el:
+        name = _local(c.tag)
+        if name in _OTSL_START or name in _OTSL_MERGE:
+            tokens = []
+            rows[-1].append((name, tokens))
+        elif name == "nl":
+            rows.append([])
+            tokens = None
+        elif tokens is None or name in _DCL_HEAD or name in _DCL_PAYLOAD or name == "picture":
+            pass  # the table's own head; a cell's head
+        elif name == "content":
+            tokens.append((True, "".join(c.itertext())))
+        else:  # a semantic element in the cell: its text, kept as it is
+            tokens += [(False, " "), (True, _dcl_text(c, set())), (False, " ")]
+        if tokens is not None and c.tail:
+            tokens.append((False, c.tail))
+    rows = [row for row in rows if row]
+    cells = []
+    for r, row in enumerate(rows):
+        for k, (token, toks) in enumerate(row):
+            if token not in _OTSL_START:
+                continue
+            cs = 1
+            while k + cs < len(row) and row[k + cs][0] in ("lcel", "xcel"):
+                cs += 1
+            rs = 1
+            while r + rs < len(rows) and k < len(rows[r + rs]) and rows[r + rs][k][0] in ("ucel", "xcel"):
+                rs += 1
+            cells.append((r, k, rs, cs, _dcl_collapse(toks)))
+    return _csv(cells) if cells else None
 
 
 def _dcl_regions(
@@ -1444,14 +1582,19 @@ def _read_dcl_page(
                       UserWarning, stacklevel=3)
     exclude = {id(el) for el, _ in found}
     w, h = frame
-    polys, texts, labels, attrs, is_text, ssu = [], [], [], [], [], []
+    polys, texts, labels, attrs, is_text, ssu, tables = [], [], [], [], [], [], []
     for el, (x0, y0, x1, y1) in found:
         polys.append(np.array([[x0 * w, y0 * h], [x1 * w, y0 * h], [x1 * w, y1 * h], [x0 * w, y1 * h]],
                               dtype=np.float64))
         name = _local(el.tag)
-        texts.append("" if name == "picture" else _dcl_text(el, exclude - {id(el)}))
-        # A table with no cells is a frame whose content is unknown: not text, like a picture
-        is_text.append(name != "picture" and not (name in ("table", "index") and not texts[-1]))
+        table = _dcl_table(el) if name in ("table", "index") else None
+        tables.append(name in ("table", "index"))
+        if table is not None:
+            texts.append(table)
+        else:
+            texts.append("" if name == "picture" else _dcl_text(el, exclude - {id(el)}))
+        # A table with no text is a frame whose content is unknown: not text, like a picture
+        is_text.append(name != "picture" and bool(texts[-1]) or name not in ("picture", "table", "index"))
         head = _dcl_head(el)
         label = head["label"].get("value", "undefined") if "label" in head else "undefined"
         # A <label> is the element's subclass, except on <code>, where it names the language
@@ -1472,6 +1615,7 @@ def _read_dcl_page(
         reading_order=[idx for idx in _group_by(keys).values()] if polys else [[]],
         source_format="doclang", is_text=is_text,
         ssu_ids=ssu if any(v is not None for v in ssu) else None,
+        is_table=tables if any(tables) else None,
     )
 
 

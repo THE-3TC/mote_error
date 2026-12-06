@@ -75,7 +75,8 @@ def test_regions_classes_and_text():
     # The spec's own whitespace example
     assert page.texts[2] == "Water (H2O) is clear and odorless. This keeps two  spaces as written."
     assert page.texts[6] == "FIG. 1. A x^2 plot"
-    assert page.texts[7] == "Method Accuracy Baseline 0.8"     # located cell stays in its table
+    assert page.texts[7] == "Method,Accuracy\nBaseline,0.8"   # located cell stays in its table, as CSV
+    assert page.is_table[7] and sum(page.is_table) == 1
     assert page.texts[8] == "Outer item"                       # nested located item is its own region
     assert page.texts[9] == "Inner item"
     assert page.source_format == "doclang"

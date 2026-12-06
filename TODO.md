@@ -45,6 +45,10 @@ the rest when people ask.
       against the official schemas, SSUs included; readers fill `ssu_ids`.
 - [x] DocLang writer (`write_doclang`, `.dclg` and `.dclx`), validated against
       the DocLang project's 0.11 XSD.
+- [x] Tables are one region and one SSU (`TextRegions.is_table`), their text
+      the table as CSV laid out from PAGE `TableCellRole` / Transkribus
+      `TableCell` / DocLang OTSL. Writers save the CSV only; structure is left
+      to the formats' own tools.
 - [ ] Docs site, organised by what data you have (regions only, or character
       positions too).
 
@@ -63,6 +67,9 @@ the rest when people ask.
       numbers.
 - [ ] A real-library check of `Predictions.from_ultralytics` (only tested
       against stand-in objects so far). The CPU YOLO example would do this.
+- [ ] Maybe a table-structure metric (TEDS). It would need the readers to
+      keep cell structure (spans, headers), which they now read only to lay
+      out the CSV.
 - [ ] hOCR reader.
 - [ ] MOTe for natural scenes: `GroundTruth.from_coco_panoptic` and a docs page.
       Keep `GroundTruth` free of document-only fields so this stays a converter

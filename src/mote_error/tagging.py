@@ -73,7 +73,7 @@ def tag_ssus(regions: TextRegions, *, max_gap: float = 0.01) -> List[str]:
     have the same class and it sits directly below that region: overlapping
     it horizontally by more than half the narrower one, with a vertical gap
     of at most ``max_gap``. Otherwise it starts a new SSU. Non-text regions
-    (images, graphics, ...) are always their own SSU, as are regions the
+    (images, graphics, ...) and tables are always their own SSU, as are regions the
     reading order does not reach; the latter need no class.
 
     Args:
@@ -95,6 +95,8 @@ def tag_ssus(regions: TextRegions, *, max_gap: float = 0.01) -> List[str]:
         raise _no_classes(regions)
     labels: List[Optional[str]] = list(regions.labels)
     is_text = regions.is_text if regions.is_text is not None else [True] * n
+    # A table is one SSU, never joined to its neighbours
+    joins = [is_text[i] and not (regions.is_table and regions.is_table[i]) for i in range(n)]
 
     if regions.reading_order is None:
         if regions.source_format == "page":
@@ -128,7 +130,7 @@ def tag_ssus(regions: TextRegions, *, max_gap: float = 0.01) -> List[str]:
         for i in group:
             if ids[i] is not None:  # a region counts in its first group only
                 continue
-            if (prev is not None and is_text[i] and is_text[prev] and labels[i] == labels[prev]
+            if (prev is not None and joins[i] and joins[prev] and labels[i] == labels[prev]
                     and _continues(boxes[prev], boxes[i], gap)):
                 ids[i] = ids[prev]
             else:

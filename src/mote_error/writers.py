@@ -27,7 +27,7 @@ import warnings
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Hashable, List, Optional, Sequence, Union
+from typing import Any, Dict, Hashable, List, Optional, Sequence, Union
 
 import numpy as np
 
@@ -143,6 +143,9 @@ def write_page_xml(
     - Non-text regions become the matching region (``image`` ->
       ``ImageRegion``, ``table`` -> ``TableRegion``, ...), else an
       ``ImageRegion`` with the class in ``custom``.
+    - A table (:attr:`TextRegions.is_table`) becomes a ``TableRegion``
+      holding one ``TextRegion`` of the same shape with the table's text
+      (CSV). Cells are not written: for that, use the format's own tools.
     - SSUs go in each region's ``<Labels><Label type="ssu" value="X"/></Labels>``.
     - The reading order is written as a ``<ReadingOrder>``: one
       ``OrderedGroup`` per group of :attr:`TextRegions.reading_order`, or
@@ -168,6 +171,7 @@ def write_page_xml(
     ids = _unique_ids(regions, "r")
     is_text = regions.is_text or [True] * len(regions)
     labels = regions.labels or [None] * len(regions)
+    tables = regions.is_table or [False] * len(regions)
     if image_filename is None:
         image_filename = Path(path).with_suffix(".png").name if path is not None else "page.png"
 
@@ -207,7 +211,11 @@ def write_page_xml(
         label = labels[i]
         custom: List[str] = []
         attrs: Dict[str, str] = {"id": ids[i]}
-        if is_text[i]:
+        if tables[i]:
+            element = "TableRegion"
+            if label is not None and label != "table":
+                custom.append(f"structure {{type:{_custom_value(label)};}}")
+        elif is_text[i]:
             element = "TextRegion"
             if label is not None:
                 if label in _PAGE_TEXT_TYPES:
@@ -228,7 +236,11 @@ def write_page_xml(
             coords.set("conf", f"{conf:g}")
         if ssu[i] is not None:  # after Coords, before TextEquiv, as the schema orders them
             ET.SubElement(ET.SubElement(el, q("Labels")), q("Label"), type="ssu", value=ssu[i])
-        if is_text[i] and regions.texts[i]:
+        if element == "TableRegion" and regions.texts[i]:  # a TableRegion holds no text itself
+            inner = ET.SubElement(el, q("TextRegion"), id=f"{ids[i]}_text")
+            ET.SubElement(inner, q("Coords"), points=_page_points(regions.polygons[i], size))
+            ET.SubElement(ET.SubElement(inner, q("TextEquiv")), q("Unicode")).text = regions.texts[i]
+        elif is_text[i] and regions.texts[i]:
             ET.SubElement(ET.SubElement(el, q("TextEquiv")), q("Unicode")).text = regions.texts[i]
     return _finish(root, path)
 
@@ -259,6 +271,9 @@ def write_alto(
       it need not be a line on the page (most modern OCR text is not
       diplomatic). With ``diplomatic_lines=True`` each line of the text
       becomes its own ``TextLine``.
+    - ALTO has no tables, so a table (:attr:`TextRegions.is_table`) is a
+      ``TextBlock`` holding the table as CSV, one ``TextLine`` per row,
+      with a warning.
     - Non-text regions become ``Illustration``\\ s
       (``GraphicalElement`` for the class ``graphical_element``).
     - Classes become ``LayoutTag``\\ s, and SSUs ``StructureTag``\\ s with
@@ -289,6 +304,7 @@ def write_alto(
     ids = _unique_ids(regions, "block_")
     is_text = regions.is_text or [True] * len(regions)
     labels = regions.labels or [None] * len(regions)
+    tables = regions.is_table or [False] * len(regions)
     if image_filename is None:
         image_filename = Path(path).with_suffix(".png").name if path is not None else "page.png"
 
@@ -343,7 +359,9 @@ def write_alto(
         if not is_text[i]:
             continue
         text = regions.texts[i]
-        lines = [line.split() for line in text.split("\n")] if diplomatic_lines else [text.split()]
+        # A table's rows are its lines
+        split = diplomatic_lines or tables[i]
+        lines = [line.split() for line in text.split("\n")] if split else [text.split()]
         for k, words in enumerate(w for w in lines if w):
             # No position: only the block's is known, and lines are not made up
             line = ET.SubElement(el, q("TextLine"), ID=f"{ids[i]}_line_{k + 1}")
@@ -351,6 +369,10 @@ def write_alto(
                 if j:
                     ET.SubElement(line, q("SP"))
                 ET.SubElement(line, q("String"), CONTENT=word)
+    n_tables = sum(t and bool(regions.texts[i]) for i, t in enumerate(tables))
+    if n_tables:
+        warnings.warn(f"ALTO has no tables: {_n(n_tables, 'table')} written as TextBlocks holding the "
+                      "table as CSV, one line per row", UserWarning, stacklevel=2)
     return _finish(root, path)
 
 
@@ -388,10 +410,10 @@ def write_doclang(
       warning naming the unmapped classes. The class itself is kept as the
       element's ``<label>`` whenever it differs from the element name, so
       :func:`~mote_error.read_doclang` gives the same classes back.
-    - An empty ``<table>`` (from the ``table`` target) is a frame: a region
-      has no cells, so none are written. A ``table`` region with text (as
-      :func:`~mote_error.read_doclang` gives) becomes ``<text>`` with the
-      label ``table``, with a warning. DocLang's ``caption`` and ``marker``
+    - A table (:attr:`TextRegions.is_table`, or a region mapped to
+      ``table``) becomes a ``<table>``: its CSV text as a plain grid of
+      ``<fcel/>`` cells, or an empty frame if it has no text. Merged cells
+      and headers are not written: for those, use the format's own tools. DocLang's ``caption`` and ``marker``
       cannot stand alone, so they become ``<text>`` with their label, with
       no mapping needed.
     - Locations are whole pixels: ``<default_resolution>`` is the first
@@ -420,9 +442,9 @@ def write_doclang(
             "heading", "Running head": "page_header", "Photo": "picture"}``.
             Targets are ``text``, ``heading``, ``page_header``,
             ``page_footer``, ``footnote``, ``formula``, ``code``,
-            ``picture``, ``chart`` and ``table``. ``picture``, ``chart`` and
-            ``table`` hold no text, so mapping a region with text to them
-            is an error; map a class to ``text`` to keep it as text and
+            ``picture``, ``chart`` and ``table``. ``picture`` and ``chart``
+            hold no text, so mapping a region with text to them is an
+            error; a region with text mapped to ``table`` is read as CSV; map a class to ``text`` to keep it as text and
             silence the warning.
 
     Returns:
@@ -436,7 +458,6 @@ def write_doclang(
     if wrong:
         raise ValueError(f"unknown DocLang targets {wrong}; use one of {sorted(_DOCLANG_TARGETS)}")
     unmapped: set = set()
-    cell_less = 0
     if ssu_ids is not None and len(pages) > 1:
         raise ValueError("ssu_ids is for a single page; give each page its own ssu_ids instead")
     sizes = [_image_size(p) for p in pages]
@@ -459,6 +480,17 @@ def write_doclang(
         ssu = _ssu_list(regions, ssu_ids if n == 0 else None)
         is_text = regions.is_text or [True] * len(regions)
         labels = regions.labels or [None] * len(regions)
+        tables = regions.is_table or [False] * len(regions)
+
+        def locate(el: ET.Element, poly: np.ndarray) -> None:
+            x0, y0 = poly.min(axis=0)
+            x1, y1 = poly.max(axis=0)
+            for k, v in enumerate((x0, y0, x1, y1)):
+                bound = size[k % 2]
+                loc = {"value": str(int(min(max(round(float(v)), 0), bound - 1)))}
+                if own_resolution:
+                    loc["resolution"] = str(bound)
+                ET.SubElement(el, q("location"), loc)
 
         # Containers: a <group> per reading-order group when there are several
         groups = [g for g in (regions.reading_order or []) if g]
@@ -482,16 +514,15 @@ def write_doclang(
             text = regions.texts[i]
             if label in elements:
                 target = elements[label]
-            elif label == "table" and text:  # a table's text without its cells: not a <table>
-                target = "text"
-                cell_less += 1
+            elif tables[i]:
+                target = "table"
             elif label in _DOCLANG_TARGETS - {"chart"}:
                 target = label
             else:
                 target = "text" if is_text[i] else "picture"
                 if label is not None and is_text[i] and label not in _DOCLANG_NESTED:
                     unmapped.add(label)
-            if target in ("picture", "chart", "table") and text:
+            if target in ("picture", "chart") and text:
                 raise ValueError(
                     f"class {label!r} is mapped to {target!r}, which holds no text, but a region of it has "
                     f"text ({text[:40]!r}); map it to 'text' or another text element")
@@ -501,28 +532,18 @@ def write_doclang(
             el = ET.SubElement(parent, q(element), attrs)
             if label is not None and label != element:
                 ET.SubElement(el, q("label"), value=label)
-            poly = regions.polygons[i]
-            x0, y0 = poly.min(axis=0)
-            x1, y1 = poly.max(axis=0)
-            for k, v in enumerate((x0, y0, x1, y1)):
-                bound = size[k % 2]
-                loc = {"value": str(int(min(max(round(float(v)), 0), bound - 1)))}
-                if own_resolution:
-                    loc["resolution"] = str(bound)
-                ET.SubElement(el, q("location"), loc)
+            locate(el, regions.polygons[i])
             if ssu[i] is not None:
                 ET.SubElement(ET.SubElement(el, q("custom")), f"{{{MOTE_NS}}}ssu", value=ssu[i])
-            if is_text_el and text:  # body text after the head
+            if target == "table" and text:
+                _otsl(el, text, q)
+            elif is_text_el and text:  # body text after the head
                 if " ".join(text.split()) == text:  # DocLang's whitespace rules leave it as it is
                     depth = 1 if parent is root else 2
                     el[-1].tail = f"\n{'  ' * (depth + 1)}{text}\n{'  ' * depth}"
                 else:  # newlines or repeated spaces: <content> keeps them literally
                     ET.SubElement(el, q("content")).text = text
 
-    if cell_less:
-        warnings.warn(
-            f"{cell_less} 'table' regions have text but no cells, so they were written as <text> with "
-            "the label 'table'", UserWarning, stacklevel=2)
     if unmapped:
         warnings.warn(
             f"classes {sorted(unmapped)} have no DocLang element, so they were written as <text> with the "
@@ -537,6 +558,30 @@ def write_doclang(
         else:
             path.write_text(xml, encoding="utf-8")
     return xml
+
+
+def _n(n: int, noun: str) -> str:
+    return f"{n} {noun}{'' if n == 1 else 's'}"
+
+
+def _otsl(el: ET.Element, text: str, q: Any) -> None:
+    """A table's CSV text as a plain OTSL grid in ``el``: ``fcel`` (``ecel`` if empty) per
+    cell, short rows padded, ``nl`` after each row."""
+    import csv
+    import io
+
+    rows = list(csv.reader(io.StringIO(text)))
+    width = max((len(row) for row in rows), default=0)
+    for row in rows:
+        for cell in row + [""] * (width - len(row)):
+            ET.SubElement(el, q("fcel" if cell else "ecel"))
+            if not cell:
+                continue
+            if " ".join(cell.split()) == cell:
+                el[-1].tail = cell
+            else:
+                ET.SubElement(el, q("content")).text = cell
+        ET.SubElement(el, q("nl"))
 
 
 def _write_dclx(path: Path, xml: str) -> None:

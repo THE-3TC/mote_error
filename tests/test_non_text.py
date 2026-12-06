@@ -31,16 +31,16 @@ PAGE = f"""<PcGts xmlns="http://schema.primaresearch.org/PAGE/gts/pagecontent/20
 class TestPage:
     def test_non_text_regions_included_by_default(self):
         page = read_page_xml(PAGE)
-        assert page.ids == ["t1", "i1", "i2", "g1", "cell1", "tab2"]  # tab1 gives way to its cell
-        assert page.labels == ["paragraph", "image", "image", "graphic", "paragraph", "table"]
-        assert page.is_text == [True, False, False, False, True, False]
+        assert page.ids == ["t1", "i1", "i2", "g1", "tab1", "tab2"]   # a table is one region, cells and all
+        assert page.labels == ["paragraph", "image", "image", "graphic", "table", "table"]
+        assert page.is_text == [True, False, False, False, True, False]  # tab2 is an empty frame
         assert page.texts[1] == ""
         assert page.attribute("type")[3] == "logo"
         assert page.text == "para\ncell"
 
     def test_text_only(self):
         page = read_page_xml(PAGE, text_only=True)
-        assert page.ids == ["t1", "cell1"]
+        assert page.ids == ["t1", "tab1"]
 
     def test_lines_have_no_images(self):
         assert len(read_page_xml(PAGE, level="line")) == 0

@@ -83,7 +83,7 @@ class TestDataFrame:
     def test_to_dataframe_columns(self, page):
         df = page.to_dataframe()
         assert list(df.columns) == ["image_width", "image_height", "id", "x", "y", "width", "height",
-                                    "polygon_points", "text", "class", "ssu_id", "is_text", "confidence"]
+                                    "polygon_points", "text", "class", "ssu_id", "is_text", "is_table", "confidence"]
         assert df.loc[4, ["x", "y", "width", "height"]].tolist() == [520, 400, 460, 380]
 
     def test_column_mapping(self):
@@ -349,12 +349,14 @@ class TestDocLang:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             pages = read_doclang_pages(DOC)
-        with pytest.warns(UserWarning, match="1 'table' regions have text but no cells"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
             xml = write_doclang(pages)                   # DocLang's own classes need no mapping
         valid_doclang(xml)
         again = read_doclang_pages(xml)
         assert [p.labels for p in again] == [p.labels for p in pages]
         assert [p.texts for p in again] == [p.texts for p in pages]
+        assert [p.is_table for p in again] == [p.is_table for p in pages]   # tables stay tables
 
     def test_page_to_doclang(self, page):
         valid_doclang(write_doclang(read_page_xml(write_page_xml(page)), elements=ELEMENTS))
