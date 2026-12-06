@@ -1,4 +1,5 @@
-"""Readers for PAGE XML and ALTO XML, the two standard OCR/layout formats.
+"""Readers for PAGE XML and ALTO XML, the two standard OCR/layout formats,
+and for METS documents that link ALTO pages into articles.
 
 Both formats hold regions and their text together, so one file gives the
 predicted regions for :func:`~mote_error.mote` and the per-region OCR strings
@@ -36,7 +37,7 @@ from __future__ import annotations
 import re
 import warnings
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, Hashable, List, Optional, Sequence, Tuple, Union
 
@@ -72,14 +73,16 @@ class TextRegions:
             records it or it was given.
         ids: Each region's ``id`` / ``ID`` attribute.
         labels: Each region's class: the PAGE ``type`` (region level only),
-            or for ALTO the ``LABEL`` of the tag its ``TAGREFS`` points to.
-            None when the file gives no classes.
+            for ALTO the ``LABEL`` of the tag its ``TAGREFS`` points to, or
+            for METS the ``TYPE`` of the logical ``div`` listing it. None
+            when the file gives no classes.
         attributes: Each region's raw XML attributes.
         level: The ``level`` the file was read at.
         reading_order: Groups of region indices, each in reading order, from
-            PAGE's ``<ReadingOrder>`` (region level only). None means the
-            file has none, so document order is all there is.
-        source_format: ``"page"`` or ``"alto"``.
+            PAGE's ``<ReadingOrder>`` (region level only) or METS articles
+            (one group each). No SSU crosses a group. None means the file
+            has none, so document order is all there is.
+        source_format: ``"page"``, ``"alto"`` or ``"mets"``.
     """
 
     polygons: List[Polygon]
@@ -516,7 +519,9 @@ def _read_alto_page(
     level: str,
     image_size: Optional[ImageSize],
     dpi: Optional[float],
+    elements: Optional[List[ET.Element]] = None,
 ) -> TextRegions:
+    """One ALTO page; ``elements``, if given, collects each region's element."""
     page_dims = None
     if page.get("WIDTH") and page.get("HEIGHT"):
         page_dims = (float(page.get("WIDTH")), float(page.get("HEIGHT")))
@@ -553,6 +558,8 @@ def _read_alto_page(
             x, y, w, h = box
             poly = np.array([[x, y], [x + w, y], [x + w, y + h], [x, y + h]], dtype=np.float64)
         polys.append(poly * np.array([sx, sy]))
+        if elements is not None:
+            elements.append(el)
         texts.append(_alto_text(el))
         ids.append(el.get("ID"))
         labels.append(_alto_label(el, tags))
@@ -645,4 +652,266 @@ def read_alto_pages(
     ]
 
 
-__all__ = ["read_page_xml", "read_alto", "read_alto_pages", "TextRegions"]
+# ---------------------------------------------------------------------------
+# METS (with ALTO)
+# ---------------------------------------------------------------------------
+
+_XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
+_ALTO_GROUPS = {"alto", "text", "fulltext", "ocr"}
+
+
+def _mets_alto_files(root: ET.Element, base: Path) -> Dict[str, Path]:
+    """File ID -> path of every ALTO file in the ``<fileSec>``, in file order.
+
+    A file counts as ALTO when its ``fileGrp`` ``USE`` is ALTO, TEXT,
+    FULLTEXT or OCR, or its ``MIMETYPE`` is an XML type.
+    """
+    out: Dict[str, Path] = {}
+    for grp in _iter(root, "fileGrp"):
+        use = (grp.get("USE") or "").strip().lower()
+        for f in _children(grp, "file"):
+            mime = (f.get("MIMETYPE") or "").lower()
+            if use not in _ALTO_GROUPS and not mime.endswith("xml"):
+                continue
+            loc = _child(f, "FLocat")
+            href = (loc.get(_XLINK_HREF) or loc.get("href")) if loc is not None else None
+            if not f.get("ID") or not href:
+                continue
+            if href.startswith("file://"):
+                href = href[len("file://"):]
+            out[f.get("ID")] = base / href
+    return out
+
+
+def _mets_page_files(root: ET.Element, alto: Dict[str, Path]) -> List[str]:
+    """The ALTO file ID of each page, in the physical structMap's order (else file order)."""
+    for smap in _iter(root, "structMap"):
+        if (smap.get("TYPE") or "").upper() != "PHYSICAL":
+            continue
+        pages: List[Tuple[str, str]] = []
+        for div in _iter(smap, "div"):
+            if (div.get("TYPE") or "").lower() != "page":
+                continue
+            fid = next((e.get("FILEID") for e in div.iter()
+                        if _local(e.tag) in ("fptr", "area") and e.get("FILEID") in alto), None)
+            if fid is not None:
+                pages.append((div.get("ORDER") or "", fid))
+        if pages:
+            if all(o.isdigit() for o, _ in pages):
+                pages.sort(key=lambda p: int(p[0]))
+            return [fid for _, fid in pages]
+    return list(alto)
+
+
+# One article: its id, and its (ALTO file ID, referenced element ID, div TYPE) areas in order
+_Article = Tuple[str, List[Tuple[str, str, Optional[str]]]]
+
+
+def _mets_articles(root: ET.Element, article_types: Sequence[str]) -> Optional[List[_Article]]:
+    """The articles of the logical structMap, or None when the file has no logical structMap."""
+    logical = [s for s in _iter(root, "structMap") if (s.get("TYPE") or "").upper() == "LOGICAL"]
+    if not logical:
+        return None
+    wanted = {t.upper() for t in article_types}
+    articles: List[_Article] = []
+    types_seen: set = set()
+
+    def walk(div: ET.Element, article: Optional[_Article], inherited: Optional[str]) -> None:
+        own = div.get("TYPE")
+        if own:
+            types_seen.add(own)
+        if article is None and own and own.upper() in wanted:
+            article = (div.get("ID") or f"article{len(articles) + 1}", [])
+            articles.append(article)
+        typ = own or inherited
+        for c in div:
+            name = _local(c.tag)
+            if name == "div":
+                walk(c, article, typ)
+            elif name == "fptr" and article is not None:
+                for area in _iter(c, "area"):
+                    if area.get("FILEID") and area.get("BEGIN"):
+                        article[1].append((area.get("FILEID"), area.get("BEGIN"), typ))
+
+    for smap in logical:
+        for c in _children(smap, "div"):
+            walk(c, None, None)
+    if not articles:
+        raise ValueError(
+            f"no div in the logical structMap has TYPE in {sorted(wanted)}. The TYPEs in this file "
+            f"are {sorted(types_seen)}: pass the ones that mark articles as article_types=...")
+    return articles
+
+
+def _alto_ref_map(page: ET.Element, elements: List[ET.Element]) -> Dict[str, List[int]]:
+    """ALTO element ID -> the regions it refers to.
+
+    An element inside a region (or the region itself) refers to that region;
+    an element containing regions, such as a ``ComposedBlock``, to all of
+    them, in document order.
+    """
+    index = {id(el): i for i, el in enumerate(elements)}
+    refs: Dict[str, List[int]] = {}
+
+    def walk(el: ET.Element, region: Optional[int]) -> List[int]:
+        if region is None and id(el) in index:
+            region = index[id(el)]
+        found: Dict[int, None] = {} if region is None else {region: None}
+        for c in el:
+            sub = walk(c, region)
+            if region is None:
+                found.update(dict.fromkeys(sub))
+        if el.get("ID"):
+            refs[el.get("ID")] = list(found)
+        return list(found)
+
+    walk(page, None)
+    return refs
+
+
+def _read_mets_page(
+    file_id: str,
+    path: Path,
+    articles: Optional[List[_Article]],
+    level: str,
+    image_size: Optional[ImageSize],
+    dpi: Optional[float],
+) -> TextRegions:
+    root, unit, pages = _alto_root(path)
+    if len(pages) != 1:
+        raise ValueError(f"{path} holds {len(pages)} <Page>s; METS pages must link one ALTO page each")
+    elements: List[ET.Element] = []
+    regions = _read_alto_page(pages[0], unit, _alto_tags(root), level, image_size, dpi, elements)
+    if articles is None:
+        return replace(regions, source_format="mets")
+
+    refs = _alto_ref_map(pages[0], elements)
+    groups: List[List[int]] = []
+    mets_labels: List[Optional[str]] = [None] * len(regions)
+    unknown = 0
+    for _, areas in articles:
+        members: Dict[int, None] = {}
+        for fid, begin, typ in areas:
+            if fid != file_id:
+                continue
+            if begin not in refs:
+                unknown += 1
+                continue
+            for i in refs[begin]:
+                members[i] = None
+                if mets_labels[i] is None:
+                    mets_labels[i] = typ
+        if members:
+            groups.append(list(members))
+    if unknown:
+        warnings.warn(f"{unknown} METS areas point to IDs not found in {path.name}; they were ignored",
+                      UserWarning, stacklevel=3)
+    labels = regions.labels
+    if labels is None and any(l is not None for l in mets_labels):
+        labels = mets_labels
+    return replace(regions, labels=labels, reading_order=groups, source_format="mets")
+
+
+def _mets_document(
+    source: Union[str, Path], article_types: Union[str, Sequence[str]],
+) -> Tuple[Dict[str, Path], List[str], Optional[List[_Article]]]:
+    root = _parse(source)
+    if not any(_local(e.tag) == "structMap" for e in root.iter()):
+        raise ValueError("no <structMap> element found; is this a METS file?")
+    is_text = isinstance(source, str) and source.lstrip().startswith("<")
+    base = Path.cwd() if is_text else Path(source).parent
+    alto = _mets_alto_files(root, base)
+    if not alto:
+        raise ValueError("this METS file links no ALTO files (no fileGrp with USE ALTO, TEXT, "
+                         "FULLTEXT or OCR, and no file with an XML MIMETYPE)")
+    if isinstance(article_types, str):
+        article_types = (article_types,)
+    articles = _mets_articles(root, article_types)
+    if articles is None:
+        warnings.warn("this METS file has no logical structMap, so its pages have no article groups",
+                      UserWarning, stacklevel=3)
+    return alto, _mets_page_files(root, alto), articles
+
+
+def read_mets(
+    source: Union[str, Path],
+    *,
+    page: Optional[int] = None,
+    level: str = "region",
+    article_types: Union[str, Sequence[str]] = ("ARTICLE",),
+    image_size: Optional[ImageSize] = None,
+    dpi: Optional[float] = None,
+) -> TextRegions:
+    """Read one page of a METS/ALTO document, with its articles.
+
+    METS links a document's ALTO files (one per page) and, in its logical
+    structMap, lists each article's blocks by ALTO ID. The page is read as by
+    :func:`read_alto`, and the articles fill in:
+
+    - :attr:`TextRegions.reading_order`: one group per article on this page,
+      its regions in the order the METS lists them. Regions in no article
+      (running heads, page numbers) are in no group.
+    - :attr:`TextRegions.labels`: the ``TYPE`` of the innermost METS ``div``
+      that lists each region (``HEADING``, ``PARAGRAPH``, ...), when the ALTO
+      file has no ``TAGREFS`` classes of its own.
+
+    So :func:`~mote_error.tag_ssus` splits each article into SSUs at changes
+    of class, column breaks and gaps, and never joins two articles.
+
+    An area may point at a region, at an element inside one (a ``TextLine``
+    when reading regions), or at an element holding several (a
+    ``ComposedBlock``). Only the area's ``BEGIN`` is used.
+
+    Args:
+        source: Path to the METS file. ALTO paths in it are resolved relative
+            to its folder (or the current folder, if ``source`` is the
+            file's contents as a string).
+        page: Which page to read, counting from 0 in the physical
+            structMap's order. Needed when the document has several pages;
+            :func:`read_mets_pages` reads them all.
+        level: As for :func:`read_alto`.
+        article_types: The logical ``div`` ``TYPE`` (or TYPEs) that marks an
+            article, case ignored. The outermost matching ``div`` is the
+            article; anything inside it belongs to it.
+        image_size: As for :func:`read_alto`, for this page.
+        dpi: As for :func:`read_alto`.
+    """
+    _check_level(level)
+    alto, files, articles = _mets_document(source, article_types)
+    if page is None:
+        if len(files) > 1:
+            raise ValueError(
+                f"this METS document has {len(files)} pages. Pass page=i (counting from 0) to read "
+                "one, or use read_mets_pages() to read them all")
+        page = 0
+    if not 0 <= page < len(files):
+        raise ValueError(f"page={page} is out of range: this document has {len(files)} pages")
+    return _read_mets_page(files[page], alto[files[page]], articles, level, image_size, dpi)
+
+
+def read_mets_pages(
+    source: Union[str, Path],
+    *,
+    level: str = "region",
+    article_types: Union[str, Sequence[str]] = ("ARTICLE",),
+    image_sizes: Optional[Sequence[ImageSize]] = None,
+    dpi: Optional[float] = None,
+) -> List[TextRegions]:
+    """Read every page of a METS/ALTO document, one :class:`TextRegions` each.
+
+    Arguments are as for :func:`read_mets`, except that ``image_sizes`` gives
+    one ``(width, height)`` per page. An article spanning pages is a group on
+    each of them.
+    """
+    _check_level(level)
+    alto, files, articles = _mets_document(source, article_types)
+    if image_sizes is not None and len(image_sizes) != len(files):
+        raise ValueError(f"got {len(image_sizes)} image_sizes for {len(files)} pages")
+    return [
+        _read_mets_page(fid, alto[fid], articles, level,
+                        image_sizes[i] if image_sizes is not None else None, dpi)
+        for i, fid in enumerate(files)
+    ]
+
+
+__all__ = ["read_page_xml", "read_alto", "read_alto_pages", "read_mets", "read_mets_pages", "TextRegions"]

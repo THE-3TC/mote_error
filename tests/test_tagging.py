@@ -88,7 +88,7 @@ class TestPage:
 
     def test_missing_type(self):
         xml = page_xml().replace('id="p5" type="paragraph"', 'id="p5"')
-        with pytest.raises(ValueError, match="1 of 9 regions have no class"):
+        with pytest.raises(ValueError, match="1 of 8 regions have no class"):
             tag_ssus(read_page_xml(xml))
 
     def test_any_vocabulary(self):

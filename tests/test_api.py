@@ -60,7 +60,7 @@ def test_top_level_is_small():
     assert set(mote_error.__all__) == {
         "mote", "cpe", "cev", "GroundTruth", "GroundTruthChars", "Predictions",
         "MOTeResult", "CPEResult", "CEVResult", "MaskInstance",
-        "read_alto", "read_alto_pages", "read_page_xml", "TextRegions", "tag_ssus",
+        "read_alto", "read_alto_pages", "read_mets", "read_mets_pages", "read_page_xml", "TextRegions", "tag_ssus",
         "load_limerick_example", "reconstruct_text",
     }
     for name in core.__all__:

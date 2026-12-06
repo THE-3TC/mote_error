@@ -15,10 +15,14 @@ Classes are only ever the ones the file states, never guessed:
 
 - PAGE: each ``TextRegion``'s ``type``.
 - ALTO: the ``LABEL`` of the tag each element's ``TAGREFS`` points to.
+- METS: the ``TYPE`` of the logical ``div`` listing each region, unless
+  the ALTO file has ``TAGREFS`` classes.
 
 Only whether two classes are equal matters, not what they mean, so any
-vocabulary works. Order comes from PAGE's ``<ReadingOrder>`` when the file
-has one, otherwise from the order of the elements in the file.
+vocabulary works. Order comes from PAGE's ``<ReadingOrder>`` or METS
+articles when the file has them, otherwise from the order of the elements in
+the file. No SSU crosses a reading-order group, so no SSU crosses a METS
+article.
 """
 
 from __future__ import annotations
@@ -32,7 +36,10 @@ _Box = Tuple[float, float, float, float]  # x1, y1, x2, y2
 
 
 def _no_classes(regions: TextRegions) -> ValueError:
-    if regions.source_format == "alto":
+    if regions.source_format == "mets":
+        hint = ("Neither the METS logical structMap (div TYPEs) nor the ALTO TAGREFS give "
+                "these regions classes, so SSUs cannot be inferred without guessing them.")
+    elif regions.source_format == "alto":
         hint = ("This ALTO file has no TAGREFS pointing to <Tags>, so it states no classes, "
                 "and SSUs cannot be inferred without guessing them.")
     elif regions.level != "region":
@@ -65,36 +72,26 @@ def tag_ssus(regions: TextRegions, *, max_gap: float = 0.01) -> List[str]:
     have the same class and it sits directly below that region: overlapping
     it horizontally by more than half the narrower one, with a vertical gap
     of at most ``max_gap``. Otherwise it starts a new SSU. Regions the
-    reading order does not reach are each their own SSU.
+    reading order does not reach are each their own SSU, and need no class.
 
     Args:
         regions: A page from :func:`~mote_error.read_page_xml` (at
-            ``level="region"``) or :func:`~mote_error.read_alto`.
+            ``level="region"``), :func:`~mote_error.read_alto` or
+            :func:`~mote_error.read_mets`.
         max_gap: The largest vertical gap between two regions of one SSU, as
             a fraction of the page height. The default, 1%, covers about 97%
             of the gaps between consecutive paragraphs in HNLA2013.
 
     Raises:
-        ValueError: When any region has no class. Classes are never guessed.
+        ValueError: When a region in the reading order has no class.
+            Classes are never guessed.
     """
     n = len(regions)
     if n == 0:
         return []
     if regions.labels is None:
         raise _no_classes(regions)
-    missing = sum(l is None for l in regions.labels)
-    if missing:
-        raise ValueError(
-            f"{missing} of {n} regions have no class, so they cannot be placed in an SSU without "
-            "guessing. Add classes to the file, or pass your own ssu_ids to to_ground_truth().")
-    labels: List[str] = list(regions.labels)  # type: ignore[arg-type]
-
-    boxes: List[_Box] = [
-        (float(p[:, 0].min()), float(p[:, 1].min()), float(p[:, 0].max()), float(p[:, 1].max()))
-        for p in regions.polygons
-    ]
-    height = regions.image_size[1] if regions.image_size else max(b[3] for b in boxes)
-    gap = max_gap * height
+    labels: List[Optional[str]] = list(regions.labels)
 
     if regions.reading_order is None:
         if regions.source_format == "page":
@@ -103,6 +100,21 @@ def tag_ssus(regions: TextRegions, *, max_gap: float = 0.01) -> List[str]:
         groups = [list(range(n))]
     else:
         groups = regions.reading_order
+
+    # Regions in no group become their own SSU, so only grouped regions need a class
+    grouped = {i for g in groups for i in g}
+    missing = sum(labels[i] is None for i in grouped)
+    if missing:
+        raise ValueError(
+            f"{missing} of {len(grouped)} regions have no class, so they cannot be placed in an SSU "
+            "without guessing. Add classes to the file, or pass your own ssu_ids to to_ground_truth().")
+
+    boxes: List[_Box] = [
+        (float(p[:, 0].min()), float(p[:, 1].min()), float(p[:, 0].max()), float(p[:, 1].max()))
+        for p in regions.polygons
+    ]
+    height = regions.image_size[1] if regions.image_size else max(b[3] for b in boxes)
+    gap = max_gap * height
 
     ids: List[Optional[str]] = [None] * n
     count = 0
@@ -120,7 +132,7 @@ def tag_ssus(regions: TextRegions, *, max_gap: float = 0.01) -> List[str]:
     for i in range(n):
         if ids[i] is None:
             count += 1
-            ids[i] = f"ssu{count}.{labels[i]}"
+            ids[i] = f"ssu{count}" if labels[i] is None else f"ssu{count}.{labels[i]}"
     return ids  # type: ignore[return-value]
 
 

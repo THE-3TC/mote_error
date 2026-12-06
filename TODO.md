@@ -32,13 +32,18 @@ the rest when people ask.
 - [x] Multi-page ALTO (`page=`, `read_alto_pages`), ALTO `<Shape>` polygons,
       repeated `custom` keys.
 - [x] Pixel-centre rasterisation for polygons and boxes alike.
-- [ ] METS reader: the logical structure map lists articles by ALTO block ID,
-      which gives semantic units directly.
+- [x] METS reader: `read_mets` / `read_mets_pages`. Articles from the logical
+      structMap become `reading_order` groups and `div TYPE`s become classes,
+      so `tag_ssus` splits articles into SSUs but never joins two.
 - [ ] Docs site, organised by what data you have (regions only, or character
       positions too).
 
 ## Later
 
+- [ ] Check `read_mets` against a real METS/ALTO issue (Europeana Newspapers,
+      BnL, ...). Tested only on a synthetic fixture so far.
+- [ ] METS: `area` ranges (`BEGIN`...`END`), PAGE files linked from METS,
+      `image_size` from the image fileGrp.
 - [ ] Confirm `cev(ignore_whitespace=True)` as the default. No whitespace stripping was found in
       the repo's experiment code, so check whether it changes the published
       numbers.

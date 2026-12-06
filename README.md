@@ -139,7 +139,7 @@ preds = Predictions.from_ultralytics(model.predict("page_3.png")[0])
 print(mote(gt, preds))
 ```
 
-### PAGE and ALTO files
+### PAGE, ALTO and METS files
 
 PAGE and ALTO hold regions and their text together, so one file serves every metric:
 
@@ -159,6 +159,7 @@ print(cev(gt.texts, ocr.texts, preds=preds))
 - Regions keep their polygons. ALTO elements use their `<Shape><Polygon>` when present (written for curved and warped lines), otherwise their rectangle.
 - **ALTO units.** Files in pixels need nothing extra. Files in `mm10` or `inch1200` need `image_size=(width, height)`, the scan's size in pixels; the scale comes from the `<Page>` dimensions, or from `dpi=` if the file has none.
 - **Multi-page ALTO.** A file holding several `<Page>`s (as Tesseract writes for a multi-page TIFF or PDF) raises an error rather than silently reading one: pass `page=i` (from 0), or use `read_alto_pages(path)` for a list with one entry per page.
+- **METS.** Digitised newspapers often come as a METS file linking one ALTO file per page, with a logical structMap that lists each article's blocks. `read_mets(path, page=i)` (or `read_mets_pages(path)`) reads a page as `read_alto` does, and fills in each article as a reading-order group and each block's METS `div TYPE` (`HEADING`, `PARAGRAPH`, ...) as its class. An article is not one SSU: `tag_ssus` still splits it at changes of class, column breaks and gaps, but never joins two articles. Pass `article_types=` when your file marks articles with another `TYPE`; the error lists the ones it has.
 
 **SSUs from the file.** `tag_ssus(page)` infers one SSU id per region when the file does not state them. Two regions share an SSU when they have the same class, are consecutive in reading order, and the second sits directly below the first (overlapping it horizontally, with a vertical gap of at most `max_gap`, 1% of the page height by default). A change of class, a column break or a gap starts a new SSU. Two articles with no heading between them, whose paragraphs touch, become one SSU, since nothing in the file separates them. The result is a plain list, so you can check or correct it before `to_ground_truth`.
 
