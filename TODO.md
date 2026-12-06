@@ -35,11 +35,18 @@ the rest when people ask.
 - [x] METS reader: `read_mets` / `read_mets_pages`. Articles from the logical
       structMap become `reading_order` groups and `div TYPE`s become classes,
       so `tag_ssus` splits articles into SSUs but never joins two.
+- [x] DocLang reader: `read_doclang` / `read_doclang_pages`, for `.dclg` and
+      `.dclx`. Located elements are regions classed by element name; threads
+      are kept as attributes but do not join SSUs.
+- [x] Non-text regions (images, graphics, tables' frames) read by default in
+      every reader, each its own SSU; `text_only=True` for the old behaviour.
 - [ ] Docs site, organised by what data you have (regions only, or character
       positions too).
 
 ## Later
 
+- [ ] Check `read_doclang` against real DocLang output (spec v0.11 is pre-1.0
+      and may change). Tested only on synthetic files so far.
 - [ ] Check `read_mets` against a real METS/ALTO issue (Europeana Newspapers,
       BnL, ...). Tested only on a synthetic fixture so far.
 - [ ] METS: `area` ranges (`BEGIN`...`END`), PAGE files linked from METS,
@@ -49,7 +56,6 @@ the rest when people ask.
       numbers.
 - [ ] A real-library check of `Predictions.from_ultralytics` (only tested
       against stand-in objects so far). The CPU YOLO example would do this.
-- [ ] DocLang reader (likely to become a standard for modern OCR output).
 - [ ] hOCR reader.
 - [ ] MOTe for natural scenes: `GroundTruth.from_coco_panoptic` and a docs page.
       Keep `GroundTruth` free of document-only fields so this stays a converter

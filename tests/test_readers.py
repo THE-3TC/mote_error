@@ -290,7 +290,7 @@ HNLA = Path(__file__).resolve().parent.parent / "data" / "HNLA2013_gt" / "pc-002
 def test_hnla_matches_dataset_loader():
     from mote_error.dataset import HNLA2013Dataset
 
-    page = read_page_xml(HNLA)
+    page = read_page_xml(HNLA, text_only=True)  # the experiments read text regions only
     ann, _, _ = HNLA2013Dataset(".", ".")._parse_xml(HNLA, "x")
     ref = np.array([[a["x"], a["y"], a["width"], a["height"]] for a in ann])
     assert np.allclose(page.to_predictions().bounding_boxes(), ref)

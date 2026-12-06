@@ -9,9 +9,9 @@ mote_error: decomposable metrics for document understanding pipelines.
   layout, when character positions are available.
 
 Convert your data with the ``from_*`` constructors on :class:`GroundTruth`,
-:class:`GroundTruthChars` and :class:`Predictions`, or read PAGE, ALTO and
-METS files with :func:`read_page_xml`, :func:`read_alto` and
-:func:`read_mets`, and infer SSUs from their classes with :func:`tag_ssus`. The array-level toolkit is in
+:class:`GroundTruthChars` and :class:`Predictions`, or read PAGE, ALTO, METS
+and DocLang files with :func:`read_page_xml`, :func:`read_alto`,
+:func:`read_mets` and :func:`read_doclang`, and infer SSUs from their classes with :func:`tag_ssus`. The array-level toolkit is in
 :mod:`mote_error.core`.
 """
 
@@ -19,7 +19,16 @@ __version__ = "0.3.0"
 
 from .inputs import GroundTruth, GroundTruthChars, Predictions
 from .evaluation import mote, cpe, cev, MOTeResult, CEVResult
-from .readers import read_alto, read_alto_pages, read_mets, read_mets_pages, read_page_xml, TextRegions
+from .readers import (
+    read_alto,
+    read_alto_pages,
+    read_doclang,
+    read_doclang_pages,
+    read_mets,
+    read_mets_pages,
+    read_page_xml,
+    TextRegions,
+)
 from .tagging import tag_ssus
 from .types import CPEResult, MaskInstance
 from .dataset import load_limerick_example, reconstruct_text
@@ -35,6 +44,8 @@ __all__ = [
     "read_alto_pages",
     "read_mets",
     "read_mets_pages",
+    "read_doclang",
+    "read_doclang_pages",
     "read_page_xml",
     "tag_ssus",
     "TextRegions",

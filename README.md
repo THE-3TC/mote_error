@@ -139,7 +139,7 @@ preds = Predictions.from_ultralytics(model.predict("page_3.png")[0])
 print(mote(gt, preds))
 ```
 
-### PAGE, ALTO and METS files
+### PAGE, ALTO, METS and DocLang files
 
 PAGE and ALTO hold regions and their text together, so one file serves every metric:
 
@@ -154,14 +154,16 @@ print(mote(gt.to_ground_truth(tag_ssus(gt)), preds))
 print(cev(gt.texts, ocr.texts, preds=preds))
 ```
 
+- **Non-text regions are part of the layout**, so they are read by default: PAGE image, graphic, chart, table, maths and other regions, ALTO `Illustration` and `GraphicalElement`, and DocLang `picture`. Their class is the region kind (`image`, `illustration`, `picture`, ...) and their text is empty; `page.is_text` tells them apart. Separators and noise are not read, as they are not content. A region holding other regions (a PAGE table of text cells) gives way to them. Pass `text_only=True` for text regions alone, as the HNLA2013 experiments used.
 - `level` sets what counts as one region: `"region"` (PAGE `TextRegion`, ALTO `TextBlock`; the default), `"line"` or `"word"`.
 - Each region's text comes from the finest level that has text, so words win over a line's own text. With several PAGE readings, the highest `conf` wins, then `index="1"`; pass `reading=2` for a specific index.
 - Regions keep their polygons. ALTO elements use their `<Shape><Polygon>` when present (written for curved and warped lines), otherwise their rectangle.
 - **ALTO units.** Files in pixels need nothing extra. Files in `mm10` or `inch1200` need `image_size=(width, height)`, the scan's size in pixels; the scale comes from the `<Page>` dimensions, or from `dpi=` if the file has none.
 - **Multi-page ALTO.** A file holding several `<Page>`s (as Tesseract writes for a multi-page TIFF or PDF) raises an error rather than silently reading one: pass `page=i` (from 0), or use `read_alto_pages(path)` for a list with one entry per page.
 - **METS.** Digitised newspapers often come as a METS file linking one ALTO file per page, with a logical structMap that lists each article's blocks. `read_mets(path, page=i)` (or `read_mets_pages(path)`) reads a page as `read_alto` does, and fills in each article as a reading-order group and each block's METS `div TYPE` (`HEADING`, `PARAGRAPH`, ...) as its class. An article is not one SSU: `tag_ssus` still splits it at changes of class, column breaks and gaps, but never joins two articles. Pass `article_types=` when your file marks articles with another `TYPE`; the error lists the ones it has.
+- **DocLang.** `read_doclang(path, page=i)` (or `read_doclang_pages`) reads `.dclg` files and `.dclx` archives. Every element with a `<location>` box is a region, classed by its element name (`heading`, `text`, `caption`, `table`, `page_footer`, ...); tables are one region, and pictures are skipped but their captions kept. DocLang coordinates sit on a grid (512 by 512 by default), so they are scaled to `image_size`, else the archive's page image, else the head's `<page_size>`, else the grid itself. Reading order is document order. `thread_id`s (a paragraph continued in the next column or page) are kept in `page.attribute("thread_id")` but do not join SSUs.
 
-**SSUs from the file.** `tag_ssus(page)` infers one SSU id per region when the file does not state them. Two regions share an SSU when they have the same class, are consecutive in reading order, and the second sits directly below the first (overlapping it horizontally, with a vertical gap of at most `max_gap`, 1% of the page height by default). A change of class, a column break or a gap starts a new SSU. Two articles with no heading between them, whose paragraphs touch, become one SSU, since nothing in the file separates them. The result is a plain list, so you can check or correct it before `to_ground_truth`.
+**SSUs from the file.** `tag_ssus(page)` infers one SSU id per region when the file does not state them. Two regions share an SSU when they have the same class, are consecutive in reading order, and the second sits directly below the first (overlapping it horizontally, with a vertical gap of at most `max_gap`, 1% of the page height by default). A change of class, a column break or a gap starts a new SSU. A non-text region (an image, a graphic) is always its own SSU. Two articles with no heading between them, whose paragraphs touch, become one SSU, since nothing in the file separates them. The result is a plain list, so you can check or correct it before `to_ground_truth`.
 
 Classes are only ever the ones the file states: the PAGE `type` of each `TextRegion`, or for ALTO the `LABEL` of the tag an element's `TAGREFS` points to. Only whether two classes are equal matters, so any vocabulary works. A file without classes raises an error rather than having them guessed.
 

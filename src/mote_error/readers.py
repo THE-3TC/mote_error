@@ -1,5 +1,5 @@
 """Readers for PAGE XML and ALTO XML, the two standard OCR/layout formats,
-and for METS documents that link ALTO pages into articles.
+for METS documents that link ALTO pages into articles, and for DocLang.
 
 Both formats hold regions and their text together, so one file gives the
 predicted regions for :func:`~mote_error.mote` and the per-region OCR strings
@@ -24,7 +24,11 @@ line      ``TextLine``            ``TextLine``
 word      ``Word``                ``String``
 ========  ======================  ===========
 
-Only text elements are read: images, tables' frames and separators are not.
+Non-text regions (images, graphics, charts, tables' frames, ...) are read
+too, at ``level="region"``, since they are part of the layout: a layout that
+ignores them is not the page's layout. Each has empty text and is always its
+own SSU. Separators and noise are not read: they are not content. Pass
+``text_only=True`` for text regions alone.
 
 Ground truth needs SSU ids. Use the ones in the file
 (``page.custom("structure", "id")`` for PAGE tagged by the experiments'
@@ -34,9 +38,11 @@ classes and reading order with :func:`~mote_error.tag_ssus`.
 
 from __future__ import annotations
 
+import io
 import re
 import warnings
 import xml.etree.ElementTree as ET
+import zipfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, Hashable, List, Optional, Sequence, Tuple, Union
@@ -82,7 +88,10 @@ class TextRegions:
             PAGE's ``<ReadingOrder>`` (region level only) or METS articles
             (one group each). No SSU crosses a group. None means the file
             has none, so document order is all there is.
-        source_format: ``"page"``, ``"alto"`` or ``"mets"``.
+        source_format: ``"page"``, ``"alto"``, ``"mets"`` or ``"doclang"``.
+        is_text: Whether each region holds text. Non-text regions (images,
+            graphics, ...) have empty text and are always their own SSU.
+            None means every region is text.
     """
 
     polygons: List[Polygon]
@@ -94,6 +103,7 @@ class TextRegions:
     level: str
     reading_order: Optional[List[List[int]]] = None
     source_format: str = "page"
+    is_text: Optional[List[bool]] = None
 
     def __len__(self) -> int:
         return len(self.texts)
@@ -104,8 +114,8 @@ class TextRegions:
 
     @property
     def text(self) -> str:
-        """The page's text: every region's text, one region per line."""
-        return "\n".join(self.texts)
+        """The page's text: every region's text, one region per line (empty ones left out)."""
+        return "\n".join(t for t in self.texts if t)
 
     def _boxes(self) -> Optional[np.ndarray]:
         """``(N, 4)`` xywh if every polygon is an axis-aligned rectangle, else None."""
@@ -292,6 +302,13 @@ def _rescale(polys: List[Polygon], sx: float, sy: float) -> List[Polygon]:
 # ---------------------------------------------------------------------------
 
 _PAGE_ELEMENT = {"region": "TextRegion", "line": "TextLine", "word": "Word"}
+# Non-text regions read at region level, and their class. Separators and noise are not content.
+_PAGE_NON_TEXT = {
+    "ImageRegion": "image", "LineDrawingRegion": "line_drawing", "GraphicRegion": "graphic",
+    "TableRegion": "table", "ChartRegion": "chart", "MapRegion": "map", "ChemRegion": "chem",
+    "MathsRegion": "maths", "MusicRegion": "music", "AdvertRegion": "advert",
+    "UnknownRegion": "unknown", "CustomRegion": "custom",
+}
 # Each element's text comes from its children when they have any, joined with this
 _PAGE_CHILD = {"TextRegion": ("TextLine", "\n"), "TextLine": ("Word", " "), "Word": ("Glyph", "")}
 
@@ -368,8 +385,18 @@ def read_page_xml(
     level: str = "region",
     reading: Union[str, int] = "best",
     image_size: Optional[ImageSize] = None,
+    text_only: bool = False,
 ) -> TextRegions:
-    """Read the text regions of a PAGE XML file (any version from 2010).
+    """Read the regions of a PAGE XML file (any version from 2010).
+
+    At ``level="region"`` the non-text regions are read too: images,
+    graphics, line drawings, charts, maps, tables, maths, chemistry, music,
+    adverts and unknown regions. Their class is the region kind
+    (``"image"``, ``"table"``, ...; the file's ``type`` subtype stays in
+    :meth:`TextRegions.attribute`), and their text is empty unless they have
+    a ``TextEquiv``. Separators and noise are not read. A region holding
+    other regions (a ``TableRegion`` of ``TextRegion`` cells) gives way to
+    them, so no area counts twice.
 
     Args:
         source: Path to the file, or its contents as a string.
@@ -380,6 +407,8 @@ def read_page_xml(
             or a specific ``index``. Elements without that index have no text.
         image_size: ``(width, height)`` to rescale the coordinates to, if the
             image you will use differs from the one the file describes.
+        text_only: Read ``TextRegion``s only, leaving out non-text regions
+            (as the HNLA2013 experiments did).
 
     Returns:
         :class:`TextRegions`. Each region's text comes from the finest level
@@ -396,25 +425,33 @@ def read_page_xml(
     if page.get("imageWidth") and page.get("imageHeight"):
         file_size = (int(float(page.get("imageWidth"))), int(float(page.get("imageHeight"))))
 
-    elements = _iter(page, _PAGE_ELEMENT[level])
-    if level == "region":  # nested regions would count their text twice: keep the innermost
-        elements = [e for e in elements if not _iter(e, "TextRegion")[1:]]
+    is_region = level == "region"
+    names = {_PAGE_ELEMENT[level]}
+    if is_region and not text_only:
+        names |= set(_PAGE_NON_TEXT)
+    elements = [e for e in page.iter() if _local(e.tag) in names]
+    if is_region:  # nested regions would count their area twice: keep the innermost
+        elements = [e for e in elements
+                    if not any(_local(d.tag) in names for d in e.iter() if d is not e)]
 
-    polys, texts, ids, labels, attrs = [], [], [], [], []
-    skipped = 0
+    polys, texts, ids, labels, attrs, is_text = [], [], [], [], [], []
+    skipped: Dict[str, int] = {}
     for el in elements:
         poly = _page_points(el)
         if poly is None:
-            skipped += 1
+            skipped[_local(el.tag)] = skipped.get(_local(el.tag), 0) + 1
             continue
+        name = _local(el.tag)
+        text_el = name not in _PAGE_NON_TEXT
         polys.append(poly)
-        texts.append(_page_text(el, reading))
+        texts.append(_page_text(el, reading) if text_el else _text_equiv(el, reading))
         ids.append(el.get("id"))
-        labels.append(el.get("type"))
+        labels.append(el.get("type") if text_el else _PAGE_NON_TEXT[name])
         attrs.append(dict(el.attrib))
+        is_text.append(text_el)
     if skipped:
-        warnings.warn(f"{skipped} {_PAGE_ELEMENT[level]} elements have no coordinates and were skipped",
-                      UserWarning, stacklevel=2)
+        counts = ", ".join(f"{n} {name}" for name, n in skipped.items())
+        warnings.warn(f"{counts} elements have no coordinates and were skipped", UserWarning, stacklevel=2)
 
     size = file_size
     if image_size is not None:
@@ -422,13 +459,12 @@ def read_page_xml(
         if file_size is not None:
             polys = _rescale(polys, image_size[0] / file_size[0], image_size[1] / file_size[1])
         size = image_size
-    is_region = level == "region"
     return TextRegions(
         polygons=polys, texts=texts, image_size=size, ids=ids,
         labels=labels if is_region and any(l is not None for l in labels) else None,
         attributes=attrs, level=level,
         reading_order=_page_reading_order(page, ids) if is_region else None,
-        source_format="page",
+        source_format="page", is_text=is_text,
     )
 
 
@@ -437,6 +473,8 @@ def read_page_xml(
 # ---------------------------------------------------------------------------
 
 _ALTO_ELEMENT = {"region": "TextBlock", "line": "TextLine", "word": "String"}
+# Non-text blocks read at region level, and their class when no TAGREFS gives one
+_ALTO_NON_TEXT = {"Illustration": "illustration", "GraphicalElement": "graphical_element"}
 _UNITS_PER_INCH = {"mm10": 254.0, "inch1200": 1200.0}
 
 
@@ -519,6 +557,7 @@ def _read_alto_page(
     level: str,
     image_size: Optional[ImageSize],
     dpi: Optional[float],
+    text_only: bool = False,
     elements: Optional[List[ET.Element]] = None,
 ) -> TextRegions:
     """One ALTO page; ``elements``, if given, collects each region's element."""
@@ -546,9 +585,12 @@ def _read_alto_page(
             "the scanned image's size in pixels" + ("" if page_dims else ", or the scan's dpi")
         )
 
-    polys, texts, ids, labels, attrs = [], [], [], [], []
+    names = {_ALTO_ELEMENT[level]}
+    if level == "region" and not text_only:
+        names |= set(_ALTO_NON_TEXT)
+    polys, texts, ids, labels, attrs, is_text = [], [], [], [], [], []
     skipped = 0
-    for el in _iter(page, _ALTO_ELEMENT[level]):
+    for el in (e for e in page.iter() if _local(e.tag) in names):
         poly = _alto_shape(el)
         if poly is None:
             box = _alto_box(el)
@@ -560,17 +602,20 @@ def _read_alto_page(
         polys.append(poly * np.array([sx, sy]))
         if elements is not None:
             elements.append(el)
-        texts.append(_alto_text(el))
+        name = _local(el.tag)
+        text_el = name not in _ALTO_NON_TEXT
+        texts.append(_alto_text(el) if text_el else "")
         ids.append(el.get("ID"))
-        labels.append(_alto_label(el, tags))
+        labels.append(_alto_label(el, tags) or (None if text_el else _ALTO_NON_TEXT[name]))
         attrs.append(dict(el.attrib))
+        is_text.append(text_el)
     if skipped:
-        warnings.warn(f"{skipped} {_ALTO_ELEMENT[level]} elements have no position and were skipped",
+        warnings.warn(f"{skipped} {' / '.join(sorted(names))} elements have no position and were skipped",
                       UserWarning, stacklevel=3)
     return TextRegions(
         polygons=polys, texts=texts, image_size=size, ids=ids,
         labels=labels if any(l is not None for l in labels) else None,
-        attributes=attrs, level=level, reading_order=None, source_format="alto",
+        attributes=attrs, level=level, reading_order=None, source_format="alto", is_text=is_text,
     )
 
 
@@ -581,8 +626,9 @@ def read_alto(
     page: Optional[int] = None,
     image_size: Optional[ImageSize] = None,
     dpi: Optional[float] = None,
+    text_only: bool = False,
 ) -> TextRegions:
-    """Read the text regions of one page of an ALTO XML file (any version).
+    """Read the regions of one page of an ALTO XML file (any version).
 
     Coordinates are converted to pixels. ALTO records its unit in
     ``<MeasurementUnit>``:
@@ -599,6 +645,10 @@ def read_alto(
     come from ``TAGREFS``: the ``LABEL`` of the ``LayoutTag``,
     ``StructureTag`` or ``OtherTag`` it points to.
 
+    At ``level="region"``, ``Illustration`` and ``GraphicalElement`` blocks
+    are read too, with empty text. Their class is their ``TAGREFS`` label,
+    else ``"illustration"`` or ``"graphical_element"``.
+
     Args:
         source: Path to the file, or its contents as a string.
         level: ``"region"`` (``TextBlock``), ``"line"`` (``TextLine``) or
@@ -611,6 +661,8 @@ def read_alto(
             coordinates when the image differs from the one described.
         dpi: The scan's resolution, used only for physical units when the
             ``<Page>`` dimensions are missing.
+        text_only: Read text elements only, leaving out illustrations and
+            graphical elements.
 
     Returns:
         :class:`TextRegions`. Text is each ``String``'s ``CONTENT``, with
@@ -626,7 +678,7 @@ def read_alto(
         page = 0
     if not 0 <= page < len(pages):
         raise ValueError(f"page={page} is out of range: this file holds {len(pages)} pages")
-    return _read_alto_page(pages[page], unit, _alto_tags(root), level, image_size, dpi)
+    return _read_alto_page(pages[page], unit, _alto_tags(root), level, image_size, dpi, text_only)
 
 
 def read_alto_pages(
@@ -635,6 +687,7 @@ def read_alto_pages(
     level: str = "region",
     image_sizes: Optional[Sequence[ImageSize]] = None,
     dpi: Optional[float] = None,
+    text_only: bool = False,
 ) -> List[TextRegions]:
     """Read every page of an ALTO XML file, one :class:`TextRegions` each.
 
@@ -647,7 +700,8 @@ def read_alto_pages(
         raise ValueError(f"got {len(image_sizes)} image_sizes for {len(pages)} pages")
     tags = _alto_tags(root)
     return [
-        _read_alto_page(p, unit, tags, level, image_sizes[i] if image_sizes is not None else None, dpi)
+        _read_alto_page(p, unit, tags, level, image_sizes[i] if image_sizes is not None else None, dpi,
+                        text_only)
         for i, p in enumerate(pages)
     ]
 
@@ -776,12 +830,14 @@ def _read_mets_page(
     level: str,
     image_size: Optional[ImageSize],
     dpi: Optional[float],
+    text_only: bool,
 ) -> TextRegions:
     root, unit, pages = _alto_root(path)
     if len(pages) != 1:
         raise ValueError(f"{path} holds {len(pages)} <Page>s; METS pages must link one ALTO page each")
     elements: List[ET.Element] = []
-    regions = _read_alto_page(pages[0], unit, _alto_tags(root), level, image_size, dpi, elements)
+    tags = _alto_tags(root)
+    regions = _read_alto_page(pages[0], unit, tags, level, image_size, dpi, text_only, elements)
     if articles is None:
         return replace(regions, source_format="mets")
 
@@ -806,10 +862,14 @@ def _read_mets_page(
     if unknown:
         warnings.warn(f"{unknown} METS areas point to IDs not found in {path.name}; they were ignored",
                       UserWarning, stacklevel=3)
-    labels = regions.labels
-    if labels is None and any(l is not None for l in mets_labels):
-        labels = mets_labels
-    return replace(regions, labels=labels, reading_order=groups, source_format="mets")
+    # Per region: the ALTO TAGREFS class, else the METS div TYPE, else the non-text kind
+    labels = [
+        _alto_label(el, tags) or mets or (None if _local(el.tag) not in _ALTO_NON_TEXT
+                                          else _ALTO_NON_TEXT[_local(el.tag)])
+        for el, mets in zip(elements, mets_labels)
+    ]
+    return replace(regions, labels=labels if any(l is not None for l in labels) else None,
+                   reading_order=groups, source_format="mets")
 
 
 def _mets_document(
@@ -841,6 +901,7 @@ def read_mets(
     article_types: Union[str, Sequence[str]] = ("ARTICLE",),
     image_size: Optional[ImageSize] = None,
     dpi: Optional[float] = None,
+    text_only: bool = False,
 ) -> TextRegions:
     """Read one page of a METS/ALTO document, with its articles.
 
@@ -852,8 +913,9 @@ def read_mets(
       its regions in the order the METS lists them. Regions in no article
       (running heads, page numbers) are in no group.
     - :attr:`TextRegions.labels`: the ``TYPE`` of the innermost METS ``div``
-      that lists each region (``HEADING``, ``PARAGRAPH``, ...), when the ALTO
-      file has no ``TAGREFS`` classes of its own.
+      that lists each region (``HEADING``, ``PARAGRAPH``, ...), unless the
+      ALTO ``TAGREFS`` give the region a class. Illustrations listed nowhere
+      are classed ``"illustration"`` (or ``"graphical_element"``).
 
     So :func:`~mote_error.tag_ssus` splits each article into SSUs at changes
     of class, column breaks and gaps, and never joins two articles.
@@ -875,6 +937,7 @@ def read_mets(
             article; anything inside it belongs to it.
         image_size: As for :func:`read_alto`, for this page.
         dpi: As for :func:`read_alto`.
+        text_only: As for :func:`read_alto`.
     """
     _check_level(level)
     alto, files, articles = _mets_document(source, article_types)
@@ -886,7 +949,7 @@ def read_mets(
         page = 0
     if not 0 <= page < len(files):
         raise ValueError(f"page={page} is out of range: this document has {len(files)} pages")
-    return _read_mets_page(files[page], alto[files[page]], articles, level, image_size, dpi)
+    return _read_mets_page(files[page], alto[files[page]], articles, level, image_size, dpi, text_only)
 
 
 def read_mets_pages(
@@ -896,6 +959,7 @@ def read_mets_pages(
     article_types: Union[str, Sequence[str]] = ("ARTICLE",),
     image_sizes: Optional[Sequence[ImageSize]] = None,
     dpi: Optional[float] = None,
+    text_only: bool = False,
 ) -> List[TextRegions]:
     """Read every page of a METS/ALTO document, one :class:`TextRegions` each.
 
@@ -909,9 +973,309 @@ def read_mets_pages(
         raise ValueError(f"got {len(image_sizes)} image_sizes for {len(files)} pages")
     return [
         _read_mets_page(fid, alto[fid], articles, level,
-                        image_sizes[i] if image_sizes is not None else None, dpi)
+                        image_sizes[i] if image_sizes is not None else None, dpi, text_only)
         for i, fid in enumerate(files)
     ]
 
 
-__all__ = ["read_page_xml", "read_alto", "read_alto_pages", "read_mets", "read_mets_pages", "TextRegions"]
+# ---------------------------------------------------------------------------
+# DocLang
+# ---------------------------------------------------------------------------
+
+# Elements of an element head: properties, not body content
+_DCL_HEAD = {"label", "thread", "xref", "href", "layer", "location", "caption",
+             "description", "summary", "custom"}
+_DCL_SEMANTIC = {"text", "heading", "footnote", "page_header", "page_footer", "field_region", "list",
+                 "table", "index", "formula", "code", "picture", "marker", "group", "field_heading",
+                 "field_item", "key", "value", "hint", "caption", "track", "cover", "frame", "audio",
+                 "voice", "chapter"}
+# OTSL cell tokens and list / track item starts: they separate the text around them
+_DCL_TOKENS = {"fcel", "ecel", "ched", "rhed", "corn", "srow", "lcel", "ucel", "xcel", "nl",
+               "ldiv", "bdiv"}
+_DCL_PAYLOAD = {"src", "tabular", "checkbox", "hours", "minutes", "seconds", "msecs"}
+_DCL_WS = re.compile(r"([ \t\r\n]+)")
+
+
+def _dcl_head(el: ET.Element) -> Dict[str, ET.Element]:
+    """The leading element-head children of ``el`` (locations under ``"location"`` are the first)."""
+    return {_local(c.tag): c for c in el if _local(c.tag) in _DCL_HEAD}
+
+
+def _dcl_box(el: ET.Element, default_res: Tuple[int, int]) -> Optional[Tuple[float, float, float, float]]:
+    """The element's location as normalised x0, y0, x1, y1 in [0, 1], or None."""
+    locs = [c for c in el if _local(c.tag) == "location"]
+    if len(locs) != 4:
+        return None
+    out = []
+    for i, loc in enumerate(locs):
+        res = float(loc.get("resolution") or default_res[i % 2])
+        out.append(float(loc.get("value")) / res)
+    return out[0], out[1], out[2], out[3]
+
+
+def _dcl_collapse(tokens: List[Tuple[bool, str]]) -> str:
+    """Apply DocLang's whitespace rules: ``(literal, text)`` pieces, literal for ``<content>``."""
+    out: List[str] = []
+    space = False
+    for literal, text in tokens:
+        if literal:
+            if text:
+                if space and out:
+                    out.append(" ")
+                out.append(text)
+                space = False
+            continue
+        for part in _DCL_WS.split(text):
+            if not part:
+                continue
+            if _DCL_WS.fullmatch(part):
+                space = True
+            else:
+                if space and out:
+                    out.append(" ")
+                out.append(part)
+                space = False
+    return "".join(out)
+
+
+def _dcl_text(el: ET.Element, exclude: set) -> str:
+    """The body text of ``el``, without element heads and without regions in ``exclude``."""
+    tokens: List[Tuple[bool, str]] = []
+
+    def gather(e: ET.Element) -> None:
+        if e.text:
+            tokens.append((False, e.text))
+        for c in e:
+            name = _local(c.tag)
+            if name in _DCL_HEAD or name in _DCL_PAYLOAD or name == "picture" or id(c) in exclude:
+                tokens.append((False, " ") if id(c) in exclude else (False, ""))
+            elif name == "content":
+                tokens.append((True, "".join(c.itertext())))
+            elif name in _DCL_TOKENS:
+                tokens.append((False, " "))
+                gather(c)  # an <ldiv> may hold a <marker>
+            else:
+                gather(c)
+            if c.tail:
+                tokens.append((False, c.tail))
+
+    gather(el)
+    return _dcl_collapse(tokens)
+
+
+def _dcl_regions(
+    body: List[ET.Element], default_res: Tuple[int, int], text_only: bool = False,
+) -> Tuple[list, int]:
+    """Located elements (pictures too, unless ``text_only``) in document order, as (element, normalised box); and the
+    number of elements with text but no location outside any region."""
+    found: List[Tuple[ET.Element, Tuple[float, float, float, float]]] = []
+    orphans = 0
+
+    def visit(el: ET.Element, in_region: bool, in_table: bool) -> None:
+        """``in_region``: an ancestor region holds this element's text; ``in_table``: and it
+        is a table, whose cells are part of it rather than regions of their own."""
+        nonlocal orphans
+        name = _local(el.tag)
+        box = None if in_table else _dcl_box(el, default_res)
+        is_region = box is not None and not (text_only and name == "picture")
+        if is_region:
+            found.append((el, box))  # type: ignore[arg-type]
+        elif not in_region and name != "picture" and (
+                (el.text or "").strip() or any((c.tail or "").strip() for c in el)):
+            orphans += 1
+        for c in el:
+            cname = _local(c.tag)
+            if cname == "caption":
+                visit(c, False, False)  # a caption is a component of its own, whatever its host
+            elif cname in _DCL_HEAD or cname in _DCL_PAYLOAD or name == "picture":
+                continue
+            elif cname in _DCL_SEMANTIC or cname == "ldiv":
+                visit(c, in_region or is_region, in_table or (is_region and name in ("table", "index")))
+
+    for el in body:
+        if _local(el.tag) in _DCL_SEMANTIC:
+            visit(el, False, False)
+    return found, orphans
+
+
+def _dcl_load(source: Union[str, Path]) -> Tuple[ET.Element, Dict[int, Tuple[int, int]]]:
+    """The ``<doclang>`` root, and for an archive the pixel size of each page image (1-based)."""
+    if isinstance(source, str) and source.lstrip().startswith("<"):
+        return ET.fromstring(source), {}
+    path = Path(source)
+    if not zipfile.is_zipfile(path):
+        return ET.parse(path).getroot(), {}
+    sizes: Dict[int, Tuple[int, int]] = {}
+    with zipfile.ZipFile(path) as z:
+        names = set(z.namelist())
+        doc = "document.xml"
+        if "_rels/.rels" in names:
+            for rel in ET.fromstring(z.read("_rels/.rels")):
+                if (rel.get("Type") or "").endswith("/relationships/document") and rel.get("Target"):
+                    doc = rel.get("Target").lstrip("/")
+        root = ET.fromstring(z.read(doc))
+        for name in names:
+            m = re.fullmatch(r"pages/(\d+)\.(png|jpe?g|webp)", name, re.IGNORECASE)
+            if m:
+                from PIL import Image
+                with Image.open(io.BytesIO(z.read(name))) as im:
+                    sizes[int(m.group(1))] = im.size
+    return root, sizes
+
+
+def _dcl_pages(root: ET.Element) -> Tuple[List[List[ET.Element]], Tuple[int, int], Dict[Optional[int], Tuple[float, float]]]:
+    """Body elements of each page, the default resolution, and the head's ``page_size``s."""
+    if _local(root.tag) != "doclang":
+        raise ValueError(f"the root element is <{_local(root.tag)}>, not <doclang>; is this a DocLang file?")
+    default_res = (512, 512)
+    page_sizes: Dict[Optional[int], Tuple[float, float]] = {}
+    pages: List[List[ET.Element]] = [[]]
+    for c in root:
+        name = _local(c.tag)
+        if name == "head":
+            for h in c:
+                hname = _local(h.tag)
+                if hname == "default_resolution":
+                    default_res = (int(h.get("width", 512)), int(h.get("height", 512)))
+                elif hname == "page_size" and h.get("width") and h.get("height"):
+                    no = int(h.get("page_no")) if h.get("page_no") else None
+                    page_sizes[no] = (float(h.get("width")), float(h.get("height")))
+        elif name == "page_break":
+            pages.append([])
+        else:
+            pages[-1].append(c)
+    return pages, default_res, page_sizes
+
+
+def _read_dcl_page(
+    body: List[ET.Element],
+    default_res: Tuple[int, int],
+    frame: Tuple[float, float],
+    image_size: Optional[ImageSize],
+    text_only: bool = False,
+) -> TextRegions:
+    found, orphans = _dcl_regions(body, default_res, text_only)
+    if orphans:
+        warnings.warn(f"{orphans} DocLang elements have text but no location and were skipped",
+                      UserWarning, stacklevel=3)
+    exclude = {id(el) for el, _ in found}
+    w, h = frame
+    polys, texts, labels, attrs, is_text = [], [], [], [], []
+    for el, (x0, y0, x1, y1) in found:
+        polys.append(np.array([[x0 * w, y0 * h], [x1 * w, y0 * h], [x1 * w, y1 * h], [x0 * w, y1 * h]],
+                              dtype=np.float64))
+        name = _local(el.tag)
+        texts.append("" if name == "picture" else _dcl_text(el, exclude - {id(el)}))
+        is_text.append(name != "picture")
+        labels.append(name)
+        head = _dcl_head(el)
+        a = {"element": name, **el.attrib}
+        for key, attr in (("label", "value"), ("layer", "value"), ("thread", "thread_id"), ("xref", "thread_id")):
+            if key in head and head[key].get(attr) is not None:
+                a["thread_id" if key == "thread" else "xref" if key == "xref" else key] = head[key].get(attr)
+        attrs.append(a)
+    size = image_size if image_size is not None else (int(round(w)), int(round(h)))
+    return TextRegions(
+        polygons=polys, texts=texts, image_size=size, ids=[None] * len(polys),
+        labels=labels, attributes=attrs, level="region",
+        reading_order=[list(range(len(polys)))], source_format="doclang", is_text=is_text,
+    )
+
+
+def _dcl_frame(
+    i: int,
+    default_res: Tuple[int, int],
+    page_sizes: Dict[Optional[int], Tuple[float, float]],
+    archive_sizes: Dict[int, Tuple[int, int]],
+    image_size: Optional[ImageSize],
+) -> Tuple[float, float]:
+    if image_size is not None:
+        return _check_image_size(image_size)
+    if i + 1 in archive_sizes:
+        return archive_sizes[i + 1]
+    if i + 1 in page_sizes:
+        return page_sizes[i + 1]
+    if None in page_sizes:
+        return page_sizes[None]
+    return default_res
+
+
+def read_doclang(
+    source: Union[str, Path],
+    *,
+    page: Optional[int] = None,
+    image_size: Optional[ImageSize] = None,
+    text_only: bool = False,
+) -> TextRegions:
+    """Read the regions of one page of a DocLang document (``.dclg`` or ``.dclx``).
+
+    Every semantic element with a ``<location>`` box is a region: a
+    ``text``, ``heading``, ``caption``, ``list`` item, ``table``,
+    ``formula``, ``page_footer`` and so on. Its class is its element name
+    and its text follows DocLang's whitespace rules, without the text of
+    regions nested in it (a located sub-list item is a region of its own).
+    A ``table`` is one region, cells included. A ``picture`` is a region
+    with empty text (its ``class``, e.g. ``chart``, is in
+    :meth:`TextRegions.attribute`); its captions are regions of their own.
+    Elements with text but no location are skipped, with a warning.
+
+    The reading order is the document order, as DocLang defines it. Each
+    region's ``thread_id`` (fragments of one component split across columns
+    or pages), ``layer`` and ``label`` are in :meth:`TextRegions.attribute`;
+    they do not join SSUs, so :func:`~mote_error.tag_ssus` still splits a
+    paragraph continued in the next column.
+
+    DocLang coordinates are on a grid (512 by 512 unless the file sets
+    ``<default_resolution>``), normalised to the page. They are scaled to
+    the first of: ``image_size``; the page image in a ``.dclx`` archive;
+    the head's ``<page_size>``; the grid itself.
+
+    Args:
+        source: Path to a ``.dclg`` file or ``.dclx`` archive, or the
+            markup as a string.
+        page: Which page to read, counting from 0; pages are separated by
+            ``<page_break/>``. Needed when the document has several pages;
+            :func:`read_doclang_pages` reads them all.
+        image_size: ``(width, height)`` in pixels of the image you will use.
+        text_only: Leave out pictures.
+    """
+    root, archive_sizes = _dcl_load(source)
+    pages, default_res, page_sizes = _dcl_pages(root)
+    if page is None:
+        if len(pages) > 1:
+            raise ValueError(
+                f"this DocLang document has {len(pages)} pages. Pass page=i (counting from 0) to read "
+                "one, or use read_doclang_pages() to read them all")
+        page = 0
+    if not 0 <= page < len(pages):
+        raise ValueError(f"page={page} is out of range: this document has {len(pages)} pages")
+    frame = _dcl_frame(page, default_res, page_sizes, archive_sizes, image_size)
+    return _read_dcl_page(pages[page], default_res, frame, image_size, text_only)
+
+
+def read_doclang_pages(
+    source: Union[str, Path],
+    *,
+    image_sizes: Optional[Sequence[ImageSize]] = None,
+    text_only: bool = False,
+) -> List[TextRegions]:
+    """Read every page of a DocLang document, one :class:`TextRegions` each.
+
+    Arguments are as for :func:`read_doclang`, except that ``image_sizes``
+    gives one ``(width, height)`` per page.
+    """
+    root, archive_sizes = _dcl_load(source)
+    pages, default_res, page_sizes = _dcl_pages(root)
+    if image_sizes is not None and len(image_sizes) != len(pages):
+        raise ValueError(f"got {len(image_sizes)} image_sizes for {len(pages)} pages")
+    out = []
+    for i, body in enumerate(pages):
+        size = image_sizes[i] if image_sizes is not None else None
+        out.append(_read_dcl_page(body, default_res,
+                                  _dcl_frame(i, default_res, page_sizes, archive_sizes, size), size,
+                                  text_only))
+    return out
+
+
+__all__ = ["read_page_xml", "read_alto", "read_alto_pages", "read_mets", "read_mets_pages",
+           "read_doclang", "read_doclang_pages", "TextRegions"]

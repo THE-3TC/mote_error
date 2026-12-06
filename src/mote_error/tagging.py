@@ -17,6 +17,7 @@ Classes are only ever the ones the file states, never guessed:
 - ALTO: the ``LABEL`` of the tag each element's ``TAGREFS`` points to.
 - METS: the ``TYPE`` of the logical ``div`` listing each region, unless
   the ALTO file has ``TAGREFS`` classes.
+- DocLang: each region's element name (``heading``, ``text``, ...).
 
 Only whether two classes are equal matters, not what they mean, so any
 vocabulary works. Order comes from PAGE's ``<ReadingOrder>`` or METS
@@ -71,13 +72,14 @@ def tag_ssus(regions: TextRegions, *, max_gap: float = 0.01) -> List[str]:
     A region joins the SSU of the region before it in reading order when both
     have the same class and it sits directly below that region: overlapping
     it horizontally by more than half the narrower one, with a vertical gap
-    of at most ``max_gap``. Otherwise it starts a new SSU. Regions the
-    reading order does not reach are each their own SSU, and need no class.
+    of at most ``max_gap``. Otherwise it starts a new SSU. Non-text regions
+    (images, graphics, ...) are always their own SSU, as are regions the
+    reading order does not reach; the latter need no class.
 
     Args:
         regions: A page from :func:`~mote_error.read_page_xml` (at
-            ``level="region"``), :func:`~mote_error.read_alto` or
-            :func:`~mote_error.read_mets`.
+            ``level="region"``), :func:`~mote_error.read_alto`,
+            :func:`~mote_error.read_mets` or :func:`~mote_error.read_doclang`.
         max_gap: The largest vertical gap between two regions of one SSU, as
             a fraction of the page height. The default, 1%, covers about 97%
             of the gaps between consecutive paragraphs in HNLA2013.
@@ -92,6 +94,7 @@ def tag_ssus(regions: TextRegions, *, max_gap: float = 0.01) -> List[str]:
     if regions.labels is None:
         raise _no_classes(regions)
     labels: List[Optional[str]] = list(regions.labels)
+    is_text = regions.is_text if regions.is_text is not None else [True] * n
 
     if regions.reading_order is None:
         if regions.source_format == "page":
@@ -104,6 +107,8 @@ def tag_ssus(regions: TextRegions, *, max_gap: float = 0.01) -> List[str]:
     # Regions in no group become their own SSU, so only grouped regions need a class
     grouped = {i for g in groups for i in g}
     missing = sum(labels[i] is None for i in grouped)
+    if missing and missing == sum(is_text[i] for i in grouped):
+        raise _no_classes(regions)  # no text region has a class: the file gives none
     if missing:
         raise ValueError(
             f"{missing} of {len(grouped)} regions have no class, so they cannot be placed in an SSU "
@@ -123,7 +128,8 @@ def tag_ssus(regions: TextRegions, *, max_gap: float = 0.01) -> List[str]:
         for i in group:
             if ids[i] is not None:  # a region counts in its first group only
                 continue
-            if prev is not None and labels[i] == labels[prev] and _continues(boxes[prev], boxes[i], gap):
+            if (prev is not None and is_text[i] and is_text[prev] and labels[i] == labels[prev]
+                    and _continues(boxes[prev], boxes[i], gap)):
                 ids[i] = ids[prev]
             else:
                 count += 1
