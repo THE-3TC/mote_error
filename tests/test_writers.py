@@ -59,7 +59,7 @@ FRAME = pd.DataFrame({
 
 @pytest.fixture
 def page():
-    return TextRegions.from_dataframe(FRAME)
+    return TextRegions.from_dataframe(FRAME, non_text_classes={"figure"})
 
 
 class TestDataFrame:
@@ -67,7 +67,7 @@ class TestDataFrame:
         assert len(page) == 5 and page.image_size == (1000, 800)
         assert page.texts[3] == "" and page.texts[1] == "first line\nsecond line"
         assert page.labels == ["heading", "plain text", "plain text", "figure", "caption"]
-        assert page.is_text == [True, True, True, False, True]   # "figure" inferred non-text
+        assert page.is_text == [True, True, True, False, True]   # named in non_text_classes
         assert page.ssu_ids == [1, 2, 3, 4, None]                # 1.0 -> 1
         assert page.polygons[4].shape == (5, 2)
         assert page.attribute("confidence")[0] == "0.9"
@@ -106,6 +106,14 @@ class TestDataFrame:
         assert page.is_text == [True, True, True, True, False]
         with pytest.raises(ValueError, match="row 4 has neither"):
             TextRegions.from_dataframe(FRAME.drop(columns="polygon_points"))
+
+    def test_non_text_classes_never_guessed(self):
+        assert TextRegions.from_dataframe(FRAME).is_text == [True] * 5   # "figure" is just a name
+        assert TextRegions.from_dataframe(FRAME, non_text_classes="figure").is_text[3] is False
+        with pytest.raises(ValueError, match="not both"):
+            TextRegions.from_dataframe(FRAME.assign(is_text=True), non_text_classes={"figure"})
+        pages = TextRegions.pages_from_dataframe(FRAME.assign(filename="a.jpg"), non_text_classes={"figure"})
+        assert pages["a.jpg"].is_text[3] is False
 
     def test_ssu_ids_used_by_to_ground_truth(self, page):
         import warnings
@@ -150,11 +158,13 @@ class TestPage:
         xml = write_page_xml(page)
         assert 'conf="0.9"' in xml and "&amp; &lt;story&gt;" in xml
 
-    def test_unsafe_custom_value(self, page):
+    def test_reserved_characters_in_classes_round_trip(self, page):
         from dataclasses import replace
-        bad = replace(page, labels=["a;b"] + page.labels[1:])
-        with pytest.raises(ValueError, match="custom attribute"):
-            write_page_xml(bad)
+        odd = ["Byline: author", "a;b {c}", "back\\slash", "figure", "caption"]
+        xml = write_page_xml(replace(page, labels=odd))
+        assert "\\u003a" in xml and "\\u005c" in xml
+        valid_page(xml)
+        assert read_page_xml(xml).labels == odd
 
     def test_needs_image_size(self, page):
         from dataclasses import replace
@@ -236,7 +246,9 @@ def test_hnla_pages_convert_validly():
                     expected.append(g)
             assert back.reading_order == expected
         valid_alto(write_alto(page))
-        dcl = read_doclang(write_doclang(page))         # DocLang is written in reading order
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")              # HNLA classes are not mapped here
+            dcl = read_doclang(write_doclang(page))      # DocLang is written in reading order
         order = list(dict.fromkeys([i for g in (page.reading_order or []) for i in g] + list(range(len(page)))))
         assert dcl.labels == [page.labels[i] for i in order]
         assert dcl.texts == [page.texts[i] for i in order]
@@ -277,9 +289,13 @@ def valid_doclang(xml):
     _validate(xml, "doclang-0.11.xsd")
 
 
+# FRAME's classes mapped to DocLang
+ELEMENTS = {"plain text": "text", "figure": "picture", "caption": "text"}
+
+
 class TestDocLang:
     def test_valid_and_round_trips(self, page, tmp_path):
-        xml = write_doclang(page, tmp_path / "p1.dclg")
+        xml = write_doclang(page, tmp_path / "p1.dclg", elements=ELEMENTS)
         valid_doclang(xml)
         back = read_doclang(tmp_path / "p1.dclg")
         assert back.labels == page.labels and back.is_text == page.is_text
@@ -291,7 +307,7 @@ class TestDocLang:
         np.testing.assert_allclose(back.polygons[4], [[520, 400], [980, 400], [980, 780], [520, 780]])
 
     def test_elements_from_classes(self, page):
-        xml = write_doclang(page)
+        xml = write_doclang(page, elements=ELEMENTS)
         assert "<heading>" in xml and '<label value="plain text" />' in xml
         assert '<picture>\n    <label value="figure" />' in xml
         assert "mote:ssu" in xml
@@ -301,7 +317,7 @@ class TestDocLang:
         from dataclasses import replace
         p1 = replace(page, reading_order=[[0, 1], [2, 3]])
         p2 = replace(page, image_size=(500, 400), polygons=[p / 2 for p in page.polygons], ssu_ids=None)
-        xml = write_doclang([p1, p2], tmp_path / "doc.dclx")
+        xml = write_doclang([p1, p2], tmp_path / "doc.dclx", elements=ELEMENTS)
         valid_doclang(xml)
         assert xml.count("<group>") == 2 and xml.count("<page_break") == 1
         b1, b2 = read_doclang_pages(tmp_path / "doc.dclx")
@@ -313,14 +329,15 @@ class TestDocLang:
 
     def test_tables_and_charts(self, page):
         from dataclasses import replace
-        frames = replace(page, labels=["heading", "Table", "chart", "figure", "caption"],
+        frames = replace(page, labels=["heading", "Table", "Diagram", "figure", "caption"],
+                         texts=["Big News", "", "", "", "Caption-ish"],
                          is_text=[True, False, False, False, True])
-        xml = write_doclang(frames)
+        xml = write_doclang(frames, elements={**ELEMENTS, "Table": "table", "Diagram": "chart"})
         valid_doclang(xml)
         assert "<table>" in xml and '<picture class="chart">' in xml
         assert "<fcel" not in xml                              # no cells are made up
         back = read_doclang(xml)
-        assert back.is_text == frames.is_text and back.labels == ["heading", "Table", "chart", "figure", "caption"]
+        assert back.is_text == frames.is_text and back.labels == ["heading", "Table", "Diagram", "figure", "caption"]
 
     def test_doclang_reader_output_rewrites(self):
         import importlib.util
@@ -332,11 +349,28 @@ class TestDocLang:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             pages = read_doclang_pages(DOC)
-        xml = write_doclang(pages)
+        with pytest.warns(UserWarning, match="1 'table' regions have text but no cells"):
+            xml = write_doclang(pages)                   # DocLang's own classes need no mapping
         valid_doclang(xml)
         again = read_doclang_pages(xml)
         assert [p.labels for p in again] == [p.labels for p in pages]
         assert [p.texts for p in again] == [p.texts for p in pages]
 
     def test_page_to_doclang(self, page):
-        valid_doclang(write_doclang(read_page_xml(write_page_xml(page))))
+        valid_doclang(write_doclang(read_page_xml(write_page_xml(page)), elements=ELEMENTS))
+
+    def test_no_guessing_from_names(self):
+        page = TextRegions.from_dataframe(FRAME.assign(**{"class": ["Title", "Header", "foo", "figure", "bar"]}),
+                                          non_text_classes={"figure"})
+        with pytest.warns(UserWarning, match=r"\['Header', 'Title', 'bar', 'foo'\]"):
+            xml = write_doclang(page)
+        assert "<heading" not in xml and "<page_header" not in xml   # Title / Header not guessed
+        xml = write_doclang(page, elements={"Title": "heading", "Header": "page_header", "foo": "text",
+                                            "bar": "footnote"})
+        assert "<heading>" in xml and "<page_header>" in xml and "<footnote>" in xml
+
+    def test_impossible_mappings(self, page):
+        with pytest.raises(ValueError, match="unknown DocLang targets"):
+            write_doclang(page, elements={"heading": "title"})
+        with pytest.raises(ValueError, match="holds no text"):
+            write_doclang(page, elements={**ELEMENTS, "plain text": "picture"})

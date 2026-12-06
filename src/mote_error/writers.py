@@ -23,6 +23,7 @@ them:
 from __future__ import annotations
 
 import re
+import warnings
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,7 +47,7 @@ _PAGE_TEXT_TYPES = {
 }
 _PAGE_KIND_ELEMENT = {kind: element for element, kind in _PAGE_NON_TEXT.items()}
 _NCNAME = re.compile(r"^[A-Za-z_][\w.\-]*$")
-_CUSTOM_UNSAFE = re.compile(r"[{};:]")
+_CUSTOM_RESERVED = re.compile(r"[{};:\\]")
 
 
 # ---------------------------------------------------------------------------
@@ -114,11 +115,10 @@ def _finish(root: ET.Element, path: Union[str, Path, None]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _custom_value(value: str, what: str) -> str:
-    if _CUSTOM_UNSAFE.search(value):
-        raise ValueError(f"{what} {value!r} contains one of {{ }} ; : which a PAGE custom attribute "
-                         "cannot hold; rename it before writing")
-    return value
+def _custom_value(value: str) -> str:
+    """A value for a PAGE ``custom`` attribute: the characters its syntax reserves
+    (``{ } ; :`` and ``\\``) as ``\\uXXXX``, which the readers decode."""
+    return _CUSTOM_RESERVED.sub(lambda m: f"\\u{ord(m.group()):04x}", value)
 
 
 def _page_points(poly: np.ndarray, size) -> str:
@@ -214,11 +214,11 @@ def write_page_xml(
                     attrs["type"] = label
                 else:
                     attrs["type"] = "other"
-                    custom.append(f"structure {{type:{_custom_value(label, 'class')};}}")
+                    custom.append(f"structure {{type:{_custom_value(label)};}}")
         else:
             element = _PAGE_KIND_ELEMENT.get(label or "", "ImageRegion")
             if label is not None and label not in _PAGE_KIND_ELEMENT:
-                custom.append(f"structure {{type:{_custom_value(label, 'class')};}}")
+                custom.append(f"structure {{type:{_custom_value(label)};}}")
         if custom:
             attrs["custom"] = " ".join(custom)
         el = ET.SubElement(page, q(element), attrs)
@@ -360,21 +360,15 @@ def write_alto(
 
 DOCLANG_NS = "https://www.doclang.ai/ns/v0"
 DOCLANG_VERSION = "0.11"
-# Classes (lower-case, "-"/" " as "_") written as a DocLang element other than <text>
-_DOCLANG_ELEMENT = {
-    **dict.fromkeys(["heading", "title", "section_header", "subheading", "subtitle"], "heading"),
-    **dict.fromkeys(["page_header", "header", "running_head", "running_header"], "page_header"),
-    **dict.fromkeys(["page_footer", "footer", "page_number", "running_footer"], "page_footer"),
-    **dict.fromkeys(["footnote", "footnote_continued", "endnote"], "footnote"),
-    **dict.fromkeys(["formula", "equation", "maths", "math"], "formula"),
-    "code": "code",
-}
+# DocLang elements a region can become; "chart" is a <picture class="chart">. A class
+# that is exactly one of these names becomes it; any other needs an explicit mapping.
+_DOCLANG_TEXT_ELEMENTS = {"text", "heading", "page_header", "page_footer", "footnote", "formula", "code"}
+_DOCLANG_TARGETS = _DOCLANG_TEXT_ELEMENTS | {"picture", "chart", "table"}
+# DocLang's own classes that cannot stand alone (a caption lives in its host's head, a
+# marker in a list item): written as <text> with the class as <label>, needing no mapping
+_DOCLANG_NESTED = {"caption", "marker"}
 _OPC_CT = "http://schemas.openxmlformats.org/package/2006/content-types"
 _OPC_RELS = "http://schemas.openxmlformats.org/package/2006/relationships"
-
-
-def _norm_class(label: str) -> str:
-    return re.sub(r"[\s-]+", "_", label.strip().lower())
 
 
 def write_doclang(
@@ -382,18 +376,24 @@ def write_doclang(
     path: Union[str, Path, None] = None,
     *,
     ssu_ids: Optional[Sequence[Optional[Hashable]]] = None,
+    elements: Optional[Dict[str, str]] = None,
 ) -> str:
     """Write regions as a DocLang document (spec 0.11), one or several pages.
 
-    - Each text region becomes a DocLang element chosen from its class:
-      ``heading``, ``page_header``, ``page_footer``, ``footnote``,
-      ``formula`` or ``code`` for the matching classes (``title``,
-      ``header``, ``footer``, ``page-number``, ...), ``text`` otherwise.
-      Its class is kept as the element's ``<label>`` when it differs from
-      the element name, so ``read_doclang`` gives the same classes back.
-    - Non-text regions become ``<picture>``\\ s (``class="chart"`` for
-      charts), except table frames, which become empty ``<table>``\\ s: a
-      region's cells are not known, so none are written.
+    - Each region becomes the DocLang element its class is mapped to in
+      ``elements``; classes are never matched by guessing at their names.
+      A class that already is a DocLang element name (``heading``,
+      ``page_footer``, ...) becomes that element. Any other text region
+      becomes ``<text>`` and any other non-text region ``<picture>``, with a
+      warning naming the unmapped classes. The class itself is kept as the
+      element's ``<label>`` whenever it differs from the element name, so
+      :func:`~mote_error.read_doclang` gives the same classes back.
+    - An empty ``<table>`` (from the ``table`` target) is a frame: a region
+      has no cells, so none are written. A ``table`` region with text (as
+      :func:`~mote_error.read_doclang` gives) becomes ``<text>`` with the
+      label ``table``, with a warning. DocLang's ``caption`` and ``marker``
+      cannot stand alone, so they become ``<text>`` with their label, with
+      no mapping needed.
     - Locations are whole pixels: ``<default_resolution>`` is the first
       page's size, and pages of another size get a ``<page_size>`` in the
       head and a ``resolution`` on each location. DocLang has boxes only,
@@ -416,6 +416,14 @@ def write_doclang(
             any other a plain DocLang file. None only returns the XML.
         ssu_ids: The SSU of each region, for a single page; defaults to
             each page's ``ssu_ids``.
+        elements: Your classes mapped to DocLang, e.g. ``{"Title":
+            "heading", "Running head": "page_header", "Photo": "picture"}``.
+            Targets are ``text``, ``heading``, ``page_header``,
+            ``page_footer``, ``footnote``, ``formula``, ``code``,
+            ``picture``, ``chart`` and ``table``. ``picture``, ``chart`` and
+            ``table`` hold no text, so mapping a region with text to them
+            is an error; map a class to ``text`` to keep it as text and
+            silence the warning.
 
     Returns:
         The DocLang XML as a string.
@@ -423,6 +431,12 @@ def write_doclang(
     pages = [pages] if isinstance(pages, TextRegions) else list(pages)
     if not pages:
         raise ValueError("no pages to write")
+    elements = dict(elements or {})
+    wrong = {c: t for c, t in elements.items() if t not in _DOCLANG_TARGETS}
+    if wrong:
+        raise ValueError(f"unknown DocLang targets {wrong}; use one of {sorted(_DOCLANG_TARGETS)}")
+    unmapped: set = set()
+    cell_less = 0
     if ssu_ids is not None and len(pages) > 1:
         raise ValueError("ssu_ids is for a single page; give each page its own ssu_ids instead")
     sizes = [_image_size(p) for p in pages]
@@ -465,14 +479,25 @@ def write_doclang(
                 root.append(parent)
                 opened.add(id(parent))
             label = labels[i]
-            norm = _norm_class(label) if label is not None else None
             text = regions.texts[i]
-            if not is_text[i]:
-                element = "table" if norm == "table" else "picture"
-                attrs = {"class": "chart"} if norm == "chart" else {}
+            if label in elements:
+                target = elements[label]
+            elif label == "table" and text:  # a table's text without its cells: not a <table>
+                target = "text"
+                cell_less += 1
+            elif label in _DOCLANG_TARGETS - {"chart"}:
+                target = label
             else:
-                element = _DOCLANG_ELEMENT.get(norm, "text") if norm is not None else "text"
-                attrs = {}
+                target = "text" if is_text[i] else "picture"
+                if label is not None and is_text[i] and label not in _DOCLANG_NESTED:
+                    unmapped.add(label)
+            if target in ("picture", "chart", "table") and text:
+                raise ValueError(
+                    f"class {label!r} is mapped to {target!r}, which holds no text, but a region of it has "
+                    f"text ({text[:40]!r}); map it to 'text' or another text element")
+            element = "picture" if target == "chart" else target
+            attrs = {"class": "chart"} if target == "chart" else {}
+            is_text_el = target in _DOCLANG_TEXT_ELEMENTS
             el = ET.SubElement(parent, q(element), attrs)
             if label is not None and label != element:
                 ET.SubElement(el, q("label"), value=label)
@@ -487,13 +512,22 @@ def write_doclang(
                 ET.SubElement(el, q("location"), loc)
             if ssu[i] is not None:
                 ET.SubElement(ET.SubElement(el, q("custom")), f"{{{MOTE_NS}}}ssu", value=ssu[i])
-            if is_text[i] and text:  # body text after the head
+            if is_text_el and text:  # body text after the head
                 if " ".join(text.split()) == text:  # DocLang's whitespace rules leave it as it is
                     depth = 1 if parent is root else 2
                     el[-1].tail = f"\n{'  ' * (depth + 1)}{text}\n{'  ' * depth}"
                 else:  # newlines or repeated spaces: <content> keeps them literally
                     ET.SubElement(el, q("content")).text = text
 
+    if cell_less:
+        warnings.warn(
+            f"{cell_less} 'table' regions have text but no cells, so they were written as <text> with "
+            "the label 'table'", UserWarning, stacklevel=2)
+    if unmapped:
+        warnings.warn(
+            f"classes {sorted(unmapped)} have no DocLang element, so they were written as <text> with the "
+            "class as its <label>. Map them with elements={...} (to 'text' to keep them as text)",
+            UserWarning, stacklevel=2)
     ET.indent(root, space="  ")
     xml = '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
     if path is not None:

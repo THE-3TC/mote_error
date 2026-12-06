@@ -47,7 +47,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Dict, Hashable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Hashable, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -225,6 +225,7 @@ class TextRegions:
         *,
         columns: Optional[Dict[str, str]] = None,
         image_size: Optional[ImageSize] = None,
+        non_text_classes: Optional[Iterable[str]] = None,
     ) -> "TextRegions":
         """One page's regions from a pandas DataFrame, one row per region.
 
@@ -242,8 +243,8 @@ class TextRegions:
         ``text``                             its text (empty if missing)
         ``class``                            its class
         ``ssu_id``                           its SSU
-        ``is_text``                          False for images, graphics, ...;
-                                             inferred from ``class`` if absent
+        ``is_text``                          False for images, graphics, ...
+                                             (or use ``non_text_classes``)
         ``confidence``                       a prediction score
         ===================================  =========================================
 
@@ -256,8 +257,15 @@ class TextRegions:
                 ``{"text": "gt_text", "filename": "page_id"}``.
             image_size: ``(width, height)``, if the frame has no
                 ``image_width`` / ``image_height`` columns.
+            non_text_classes: The classes that are not text (images,
+                graphics, ...), when the frame has no ``is_text`` column,
+                e.g. ``{"figure", "photo"}``. Class names are never guessed:
+                without either, every region is text.
         """
         col = _df_columns(df, columns)
+        if non_text_classes is not None and col["is_text"] is not None:
+            raise ValueError("give non-text regions by the is_text column or by non_text_classes, not both")
+        non_text = set([non_text_classes] if isinstance(non_text_classes, str) else non_text_classes or ())
         if col["filename"] is not None and df[col["filename"]].nunique() > 1:
             raise ValueError(
                 f"the frame holds {df[col['filename']].nunique()} pages ({col['filename']!r} column); "
@@ -299,7 +307,7 @@ class TextRegions:
         if col["is_text"] is not None:
             is_text = [True if v is None else bool(v) for v in column("is_text")]
         else:
-            is_text = [not _is_non_text_class(l) for l in (labels or [None] * len(df))]
+            is_text = [l not in non_text for l in (labels or [None] * len(df))]
         attrs = [{} if c is None else {"confidence": str(c)} for c in column("confidence")]
         return cls(
             polygons=polys, texts=texts, image_size=size,
@@ -316,10 +324,11 @@ class TextRegions:
         *,
         columns: Optional[Dict[str, str]] = None,
         image_sizes: Optional[Dict[str, ImageSize]] = None,
+        non_text_classes: Optional[Iterable[str]] = None,
     ) -> Dict[str, "TextRegions"]:
         """Every page of a DataFrame, as ``{filename: TextRegions}`` in first-seen order.
 
-        Columns are as for :meth:`from_dataframe`; ``image_sizes`` maps a
+        Arguments are as for :meth:`from_dataframe`; ``image_sizes`` maps a
         filename to its ``(width, height)`` when the frame has no size
         columns.
         """
@@ -330,7 +339,8 @@ class TextRegions:
         out: Dict[str, TextRegions] = {}
         for name, rows in df.groupby(col["filename"], sort=False):
             size = (image_sizes or {}).get(name)
-            out[name] = cls.from_dataframe(rows, columns=columns, image_size=size)
+            out[name] = cls.from_dataframe(rows, columns=columns, image_size=size,
+                                           non_text_classes=non_text_classes)
         return out
 
     def to_dataframe(
@@ -401,10 +411,6 @@ def _label_ids(labels: List[Optional[Hashable]], n: int) -> List[int]:
 
 _DF_COLUMNS = ["filename", "image_width", "image_height", "id", "x", "y", "width", "height",
                "polygon_points", "text", "class", "ssu_id", "is_text", "confidence"]
-# Classes read as non-text when a frame has no is_text column (compared lower-case, "-"/" " as "_")
-_NON_TEXT_CLASSES = {"image", "picture", "figure", "illustration", "photo", "photograph", "graphic",
-                     "graphical_element", "line_drawing", "drawing", "chart", "map", "logo",
-                     "ornament", "decoration", "stamp", "signature", "barcode", "qr_code"}
 
 
 def _df_columns(df: Any, columns: Optional[Dict[str, str]]) -> Dict[str, Optional[str]]:
@@ -441,22 +447,26 @@ def _to_float(v: Optional[str]) -> Optional[float]:
         return None
 
 
-def _is_non_text_class(label: Optional[str]) -> bool:
-    return label is not None and re.sub(r"[\s-]+", "_", label.strip().lower()) in _NON_TEXT_CLASSES
-
-
 _CUSTOM_RE = re.compile(r"([\w-]+)\s*\{([^}]*)\}")
 
 
+_CUSTOM_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
 def _parse_custom(custom: str) -> List[Tuple[str, Dict[str, str]]]:
-    """``(key, fields)`` per entry, in order; repeated keys stay separate."""
+    """``(key, fields)`` per entry, in order; repeated keys stay separate.
+
+    Values may escape characters the syntax reserves as ``\\uXXXX`` (as
+    Transkribus and :func:`~mote_error.write_page_xml` write them); they
+    are decoded.
+    """
     out: List[Tuple[str, Dict[str, str]]] = []
     for key, body in _CUSTOM_RE.findall(custom or ""):
         fields: Dict[str, str] = {}
         for part in body.split(";"):
             if ":" in part:
                 k, v = part.split(":", 1)
-                fields[k.strip()] = v.strip()
+                fields[k.strip()] = _CUSTOM_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), v.strip())
         out.append((key, fields))
     return out
 
