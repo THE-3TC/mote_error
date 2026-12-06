@@ -26,13 +26,16 @@ dependencies = [
     "numpy>=1.21.0",
     "pandas>=1.3.0",
     "pillow>=9.0.0",
-    "datasets>=2.0.0",
     "matplotlib>=3.5.0",
     "pycocotools>=2.0.0",
-    "plotnine>=0.13.6",
 ]
 
 [project.optional-dependencies]
+# DocLayNetDataset loads from HuggingFace
+datasets = [
+    "datasets>=2.0.0",
+]
+
 dev = [
     "pytest>=7.0.0",
     "pytest-cov>=4.0.0",
@@ -54,6 +57,7 @@ benchmarks = [
     "marimo>=0.8.22",
     "requests>=2.32.4",
     "jinja2>=3.1.6", #For latex tables
+    "plotnine>=0.13.6", # notebooks/analysing_results.py
     # PP-DocLayout-L — PaddlePaddle itself must be installed separately first:
     # pip install paddlepaddle==3.0.0 -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
     #"paddleocr>=2.9.0",

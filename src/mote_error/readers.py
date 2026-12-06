@@ -605,21 +605,29 @@ def _page_text(el: ET.Element, reading: Union[str, int]) -> str:
 
 
 def _page_reading_order(page: ET.Element, ids: List[Optional[str]]) -> Optional[List[List[int]]]:
-    """Leaf ``OrderedGroup``s of the ``<ReadingOrder>``, as region indices.
+    """The groups of the ``<ReadingOrder>`` that list regions, as region indices.
 
-    Regions the reading order does not reach are in no group.
+    An ordered group's regions are in its ``index`` order. An unordered
+    group (an advert's lines, say) states no order, so its regions are in
+    the order the file lists the regions themselves, as for a file with no
+    reading order. A group's nested groups are groups of their own. Regions
+    the reading order does not reach are in no group.
     """
     ro = _child(page, "ReadingOrder")
     if ro is None:
         return None
     index = {rid: i for i, rid in enumerate(ids) if rid is not None}
     groups = []
-    for group in (e for e in ro.iter() if _local(e.tag) in ("OrderedGroup", "OrderedGroupIndexed")):
-        refs = _children(group, "RegionRefIndexed")
-        if not refs:
+    for group in ro.iter():
+        name = _local(group.tag)
+        if name in ("OrderedGroup", "OrderedGroupIndexed"):
+            refs = sorted(_children(group, "RegionRefIndexed"), key=lambda r: int(r.get("index", 0)))
+            members = [index[r.get("regionRef")] for r in refs if r.get("regionRef") in index]
+        elif name in ("UnorderedGroup", "UnorderedGroupIndexed"):
+            refs = _children(group, "RegionRef")
+            members = sorted({index[r.get("regionRef")] for r in refs if r.get("regionRef") in index})
+        else:
             continue
-        refs = sorted(refs, key=lambda r: int(r.get("index", 0)))
-        members = [index[r.get("regionRef")] for r in refs if r.get("regionRef") in index]
         if members:
             groups.append(members)
     return groups
@@ -815,7 +823,9 @@ def read_page_xml(
 
 _ALTO_ELEMENT = {"region": "TextBlock", "line": "TextLine", "word": "String"}
 # Non-text blocks read at region level, and their class when no TAGREFS gives one
-_ALTO_NON_TEXT = {"Illustration": "illustration", "GraphicalElement": "graphical_element"}
+# GraphicalElement is not here: ALTO defines it as "a graphic used to separate blocks",
+# a separator, and separators are not content (as PAGE SeparatorRegions are not read)
+_ALTO_NON_TEXT = {"Illustration": "illustration"}
 _UNITS_PER_INCH = {"mm10": 254.0, "inch1200": 1200.0}
 
 
@@ -929,6 +939,21 @@ def _read_alto_page(
             "the scanned image's size in pixels" + ("" if page_dims else ", or the scan's dpi")
         )
 
+    if level == "region":
+        # The schema puts every TextLine in a TextBlock, but some tools (pdfalto)
+        # write them loose in the PrintSpace, where no region holds them
+        lines = [e for e in page.iter() if _local(e.tag) == "TextLine"]
+        in_blocks = {id(e) for b in page.iter() if _local(b.tag) == "TextBlock"
+                     for e in b.iter() if _local(e.tag) == "TextLine"}
+        loose = sum(id(e) not in in_blocks for e in lines)
+        if loose and not in_blocks:
+            raise ValueError(
+                f"this ALTO page has {loose} TextLines but no TextBlocks, so it has no regions "
+                "(pdfalto writes files like this). Read it with level='line'")
+        if loose:
+            warnings.warn(f"{loose} TextLines are outside any TextBlock and were left out; "
+                          "read with level='line' to include them", UserWarning, stacklevel=3)
+
     names = {_ALTO_ELEMENT[level]}
     if level == "region" and not text_only:
         names |= set(_ALTO_NON_TEXT)
@@ -994,9 +1019,10 @@ def read_alto(
     :func:`~mote_error.write_alto` writes); these fill
     :attr:`TextRegions.ssu_ids`.
 
-    At ``level="region"``, ``Illustration`` and ``GraphicalElement`` blocks
-    are read too, with empty text. Their class is their ``TAGREFS`` label,
-    else ``"illustration"`` or ``"graphical_element"``.
+    At ``level="region"``, ``Illustration`` blocks are read too, with empty
+    text. Their class is their ``TAGREFS`` label, else ``"illustration"``.
+    ``GraphicalElement``\ s are not read: ALTO defines them as separators
+    (Tesseract writes its column and section rules as them).
 
     Args:
         source: Path to the file, or its contents as a string.
@@ -1067,15 +1093,20 @@ _ALTO_GROUPS = {"alto", "text", "fulltext", "ocr"}
 def _mets_alto_files(root: ET.Element, base: Path) -> Dict[str, Path]:
     """File ID -> path of every ALTO file in the ``<fileSec>``, in file order.
 
-    A file counts as ALTO when its ``fileGrp`` ``USE`` is ALTO, TEXT,
-    FULLTEXT or OCR, or its ``MIMETYPE`` is an XML type.
+    The ALTO files are those of the ``fileGrp``\\ s whose ``USE`` names ALTO
+    (``"ALTO"``, ``"Alto transcription xml files"``, ...). Only when no
+    group does are files taken from groups whose ``USE`` is TEXT, FULLTEXT
+    or OCR, else any file with an XML ``MIMETYPE``. A METS file can link
+    other XML transcriptions too (the National Library of Scotland's link a
+    remote one before the ALTO), so the group that says ALTO wins.
     """
-    out: Dict[str, Path] = {}
+    tiers: List[Dict[str, Path]] = [{}, {}, {}]
     for grp in _iter(root, "fileGrp"):
         use = (grp.get("USE") or "").strip().lower()
+        tier = 0 if "alto" in use else 1 if use in _ALTO_GROUPS else 2
         for f in _children(grp, "file"):
             mime = (f.get("MIMETYPE") or "").lower()
-            if use not in _ALTO_GROUPS and not mime.endswith("xml"):
+            if tier == 2 and not mime.endswith("xml"):
                 continue
             loc = _child(f, "FLocat")
             href = (loc.get(_XLINK_HREF) or loc.get("href")) if loc is not None else None
@@ -1083,8 +1114,8 @@ def _mets_alto_files(root: ET.Element, base: Path) -> Dict[str, Path]:
                 continue
             if href.startswith("file://"):
                 href = href[len("file://"):]
-            out[f.get("ID")] = base / href
-    return out
+            tiers[tier][f.get("ID")] = base / href
+    return next((t for t in tiers if t), {})
 
 
 def _mets_page_files(root: ET.Element, alto: Dict[str, Path]) -> List[str]:
@@ -1266,7 +1297,7 @@ def read_mets(
     - :attr:`TextRegions.labels`: the ``TYPE`` of the innermost METS ``div``
       that lists each region (``HEADING``, ``PARAGRAPH``, ...), unless the
       ALTO ``TAGREFS`` give the region a class. Illustrations listed nowhere
-      are classed ``"illustration"`` (or ``"graphical_element"``).
+      are classed ``"illustration"``.
 
     So :func:`~mote_error.tag_ssus` splits each article into SSUs at changes
     of class, column breaks and gaps, and never joins two articles.

@@ -1,7 +1,9 @@
 """Tests for the DocLang reader (spec v0.11)."""
 
 import io
+import warnings
 import zipfile
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -145,3 +147,20 @@ def test_archive_uses_page_images(tmp_path):
     np.testing.assert_allclose(pages[0].polygons[0], [[0, 0], [1000, 0], [1000, 500], [0, 500]])
     assert pages[1].image_size == (512, 512)   # no image for page 2: the grid
     assert pages[1].texts == ["Two"]
+
+
+GRANITE = Path(__file__).parent / "data" / "granite" / "0015_p015.dclg"  # real model output
+
+
+def test_granite_docling_page():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        page = read_doclang(GRANITE, image_size=(2479, 3508))
+    assert len(page) == 65
+    assert set(page.labels) == {"text", "heading", "page_header"}
+    assert page.texts[:2] == ["DEC. 3, 1869.", "THE SPIRITUALIST."]
+    xs = np.concatenate([p[:, 0] for p in page.polygons])
+    ys = np.concatenate([p[:, 1] for p in page.polygons])
+    assert xs.min() >= 0 and xs.max() <= 2479 and ys.min() >= 0 and ys.max() <= 3508
+    assert xs.max() > 2000 and ys.max() > 3000          # scaled from the grid, not left on it
+    assert len(set(tag_ssus(page))) < len(page)

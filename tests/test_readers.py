@@ -153,6 +153,20 @@ class TestPage:
         with pytest.warns(UserWarning, match="no coordinates"):
             assert read_page_xml(PAGE_2010).reading_order is None
 
+    def test_unordered_groups(self):
+        # As Europeana Newspapers GT writes it: an unordered root holding ordered
+        # articles and unordered adverts, whose refs need not follow the file
+        ro = ('<ReadingOrder><UnorderedGroup id="root">'
+              '<OrderedGroup id="art"><RegionRefIndexed index="0" regionRef="r2"/>'
+              '<RegionRefIndexed index="1" regionRef="r1"/></OrderedGroup>'
+              '<UnorderedGroup id="ad"><RegionRef regionRef="s1"/><RegionRef regionRef="r3"/>'
+              '</UnorderedGroup></UnorderedGroup></ReadingOrder>')
+        xml = PAGE_2019[:PAGE_2019.index("<ReadingOrder>")] + ro + \
+            PAGE_2019[PAGE_2019.index("</ReadingOrder>") + len("</ReadingOrder>"):]
+        page = read_page_xml(xml)
+        # ordered by index; unordered in file order; the separator is not a region
+        assert page.reading_order == [[1, 0], [2]]
+
     def test_predictions(self):
         page = read_page_xml(PAGE_2019)
         preds = page.to_predictions()
@@ -193,6 +207,22 @@ class TestPage:
 
 
 class TestAlto:
+    def test_lines_without_blocks(self):
+        # pdfalto writes TextLines straight into the PrintSpace, with no TextBlocks
+        line = ('<TextLine ID="L{i}" HPOS="10" VPOS="{y}" WIDTH="80" HEIGHT="10">'
+                '<String CONTENT="line{i}" HPOS="10" VPOS="{y}" WIDTH="80" HEIGHT="10"/></TextLine>')
+        loose = "".join(line.format(i=i, y=10 + 20 * i) for i in range(2))
+        xml = ('<alto xmlns="http://www.loc.gov/standards/alto/v3/alto.xsd"><Description>'
+               '<MeasurementUnit>pixel</MeasurementUnit></Description><Layout>'
+               '<Page WIDTH="100" HEIGHT="100"><PrintSpace>{}</PrintSpace></Page></Layout></alto>')
+        with pytest.raises(ValueError, match="2 TextLines but no TextBlocks.*level='line'"):
+            read_alto(xml.format(loose))
+        assert read_alto(xml.format(loose), level="line").texts == ["line0", "line1"]
+        block = ('<TextBlock ID="B" HPOS="10" VPOS="60" WIDTH="80" HEIGHT="10">'
+                 + line.format(i=9, y=60) + '</TextBlock>')
+        with pytest.warns(UserWarning, match="2 TextLines are outside any TextBlock"):
+            assert read_alto(xml.format(loose + block)).texts == ["line9"]
+
     def test_pixel(self):
         page = read_alto(alto())
         assert len(page) == 2 and page.image_size == (200, 100)

@@ -333,7 +333,13 @@ class DocLayNetDataset:
         if self._loaded:
             return
 
-        import datasets
+        try:
+            import datasets
+        except ImportError as e:
+            raise ImportError(
+                "DocLayNetDataset needs the HuggingFace datasets package: "
+                'pip install "mote_error[datasets]"'
+            ) from e
 
         self.images_dir.mkdir(parents=True, exist_ok=True)
 

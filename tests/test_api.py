@@ -314,6 +314,8 @@ class TestGroundTruth:
             GroundTruth.from_boxes(GT_XYWH, "xywh", image_size=SIZE, ssu_ids=[1])
         with pytest.raises(ValueError, match="per_region"):
             GroundTruth.from_boxes(GT_XYWH, "xywh", image_size=SIZE, ssu_ids="each")
+        with pytest.raises(TypeError, match="got 'ssu_1_col_1'.*factorize"):
+            GroundTruth.from_boxes(GT_XYWH, "xywh", image_size=SIZE, ssu_ids=["ssu_1_col_1", "b"])
 
     def test_conflicting_labels_in_one_ssu(self):
         with pytest.raises(ValueError, match="different labels"):

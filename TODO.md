@@ -49,6 +49,32 @@ the rest when people ask.
       the table as CSV laid out from PAGE `TableCellRole` / Transkribus
       `TableCell` / DocLang OTSL. Writers save the CSV only; structure is left
       to the formats' own tools.
+- [x] Slimmer core dependencies: plotnine (notebooks only) moved to
+      `benchmarks`, `datasets` (DocLayNet loader only) to a `datasets` extra.
+- [ ] Check the readers against real files, kept as small fixtures: Docling
+      (DocLang), Tesseract (ALTO), Transkribus (PAGE), a Europeana newspaper
+      (METS/ALTO), a real Ultralytics run. Details in the "Check ..." items in
+      Later. Do this before building any further interfaces.
+  - [x] Europeana Newspapers PAGE GT (Berlin State Library, CC0; one page
+        in `tests/data/europeana`): boxes sound; `UnorderedGroup`s
+        in `<ReadingOrder>` (adverts, notices) were ignored, so their regions
+        each became an SSU. Now read as groups, in file order.
+  - [x] ALTO and METS: Transkribus ALTO (The Spiritualist GT) reads as is.
+        National Library of Scotland METS/ALTO (pdfalto): its ALTO has no
+        TextBlocks, so `level="region"` now raises pointing to `level="line"`;
+        its METS links a remote non-ALTO XML before the ALTO, so groups whose
+        `USE` names ALTO now win. Its METS has no logical structMap, so
+        articles are still untested on real data. One issue's METS and one
+        page's ALTO are in `tests/data/nls`.
+  - [x] DocLang: real Granite Docling v2 output (The Spiritualist p. 15) reads
+        cleanly and lines up with the scan; in `tests/data/granite`. Not yet
+        checked: Docling's own (non-VLM) export, `.dclx` archives, multi-page.
+  - [x] Tesseract 5.3 ALTO (same page): reads cleanly. Its column and
+        section rules are `GraphicalElement`s, which ALTO defines as
+        separators, so they are no longer read as regions (they were adding
+        Overlap and Trespass). Not committed as a fixture (800 KB).
+- [ ] Release 0.4.0: version bump, changelog, migration notes for cotescore and
+      0.3 users.
 - [ ] Docs site, organised by what data you have (regions only, or character
       positions too).
 
@@ -56,8 +82,8 @@ the rest when people ask.
 
 - [ ] Line-level DataFrames (one row per line, with its block): write real,
       positioned `TextLine`s in PAGE and ALTO.
-- [ ] Check `read_doclang` against real DocLang output (spec v0.11 is pre-1.0
-      and may change). Tested only on synthetic files so far.
+- [ ] `read_doclang` is checked on one real Granite page only (spec v0.11 is
+      pre-1.0 and may change): try Docling's own export and a `.dclx`.
 - [ ] Check `read_mets` against a real METS/ALTO issue (Europeana Newspapers,
       BnL, ...). Tested only on a synthetic fixture so far.
 - [ ] METS: `area` ranges (`BEGIN`...`END`), PAGE files linked from METS,
@@ -74,4 +100,9 @@ the rest when people ask.
 - [ ] MOTe for natural scenes: `GroundTruth.from_coco_panoptic` and a docs page.
       Keep `GroundTruth` free of document-only fields so this stays a converter
       addition.
+- [ ] Maybe a MOTe CLI over PAGE / ALTO / METS / DocLang folders, once real
+      datasets have been tried. Sketch: formats read from the files' root
+      elements, files paired by name and pages in order (equal page counts
+      required; DocLang is usually one file per document), GT SSUs from the
+      file or `tag_ssus`, never one per region by default.
 - [ ] Recipes for OCR engines (Tesseract, EasyOCR) as docs examples, not code.

@@ -72,6 +72,18 @@ class TestPage:
         assert gt.ssu_to_class is not None
         assert mote(gt, page.to_predictions()).mote == pytest.approx(0)
 
+    def test_unordered_group_is_a_group(self):
+        # An advert as stacked lines, listed in an UnorderedGroup out of file order
+        ad = [("a1", "paragraph", 10, 10, 90, 20), ("a2", "paragraph", 10, 21, 90, 30),
+              ("a3", "paragraph", 10, 31, 90, 40)]
+        xml = page_xml(ad, order=None).replace(
+            '<Page imageFilename="p.png" imageWidth="200" imageHeight="100">',
+            '<Page imageFilename="p.png" imageWidth="200" imageHeight="100"><ReadingOrder>'
+            '<UnorderedGroup id="ad"><RegionRef regionRef="a3"/><RegionRef regionRef="a1"/>'
+            '<RegionRef regionRef="a2"/></UnorderedGroup></ReadingOrder>')
+        page = read_page_xml(xml)
+        assert groups(page, tag_ssus(page)) == [["a1", "a2", "a3"]]
+
     def test_no_reading_order_uses_document_order(self):
         page = read_page_xml(page_xml(order=None))
         with pytest.warns(UserWarning, match="no <ReadingOrder>"):
@@ -146,3 +158,17 @@ def test_hnla_ssus_are_single_class():
         for s, lab in zip(ssu, page.labels):
             classes.setdefault(s, set()).add(lab)
         assert all(len(c) == 1 for c in classes.values())
+
+
+BERLIN = Path(__file__).parent / "data" / "europeana" / "pc-00675690.xml"  # CC0
+
+
+def test_europeana_adverts_join():
+    # Real GT: adverts and notices are UnorderedGroups of line-like regions.
+    # Only page furniture is left outside the reading order.
+    page = read_page_xml(BERLIN, text_only=True)
+    grouped = {i for g in page.reading_order for i in g}
+    outside = {page.labels[i] for i in range(len(page)) if i not in grouped}
+    assert outside <= {"page-number", "header", "caption"}
+    ssu = tag_ssus(page)
+    assert len(set(ssu)) < len(page)

@@ -46,6 +46,7 @@ dmypy.json
 
 # Data
 data/
+!tests/data/
 data/raw/
 data/processed/
 *.csv

@@ -747,6 +747,10 @@ def _resolve_ssu_ids(ssu_ids: Any, n: int) -> np.ndarray:
     ids = _to_numpy(ssu_ids).reshape(-1)
     if len(ids) != n:
         raise ValueError(f"got {len(ids)} ssu_ids for {n} regions")
+    if not np.issubdtype(ids.dtype, np.number):
+        example = next((v for v in ids.tolist() if not isinstance(v, (int, float))), ids[0])
+        raise TypeError(f"ssu_ids must be positive integers, got {example!r}. Map labels to "
+                        "integers first, e.g. pd.factorize(labels)[0] + 1")
     if not np.issubdtype(ids.dtype, np.integer):
         if not np.all(np.mod(ids, 1) == 0):
             raise TypeError("ssu_ids must be integers")

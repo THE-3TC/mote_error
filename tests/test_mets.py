@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from mote_error import read_mets, read_mets_pages, tag_ssus
+from mote_error import read_alto, read_mets, read_mets_pages, tag_ssus
 
 
 def _alto(blocks: str) -> str:
@@ -185,3 +185,41 @@ def test_no_logical_structmap(tmp_path):
 def test_not_mets():
     with pytest.raises(ValueError, match="METS"):
         read_mets("<root/>")
+
+
+def test_alto_group_wins_over_other_xml(tmp_path):
+    # As the National Library of Scotland writes them: a remote, non-ALTO OCR
+    # XML is linked before the local ALTO, and neither group's USE is a plain name
+    (tmp_path / "alto").mkdir()
+    (tmp_path / "alto" / "0001.xml").write_text(ALTO_P2)
+    xml = """<mets xmlns="http://www.loc.gov/METS/" xmlns:xlink="http://www.w3.org/1999/xlink">
+      <fileSec>
+        <fileGrp USE="OCR transcription xml files">
+          <file ID="OCR1" MIMETYPE="application/xml"><FLocat LOCTYPE="URL" xlink:href="https://example.org/1.xml"/></file>
+        </fileGrp>
+        <fileGrp USE="Alto transcription xml files">
+          <file ID="ALTO1" MIMETYPE="application/xml"><FLocat LOCTYPE="URL" xlink:href="file://./alto/0001.xml"/></file>
+        </fileGrp>
+      </fileSec>
+      <structMap TYPE="PHYSICAL"><div TYPE="ISSUE">
+        <div TYPE="PAGE" ORDER="1"><fptr FILEID="OCR1"/><fptr FILEID="ALTO1"/></div>
+      </div></structMap>
+    </mets>"""
+    path = tmp_path / "mets.xml"
+    path.write_text(xml)
+    with pytest.warns(UserWarning, match="no logical structMap"):
+        page = read_mets(path)
+    assert page.ids == ["P2_TB1", "P2_TB2"]
+
+
+NLS = Path(__file__).parent / "data" / "nls"  # real NLS METS/ALTO, see its README
+
+
+def test_nls_issue():
+    alto = NLS / "alto" / "136998982.34.xml"
+    with pytest.raises(ValueError, match="no TextBlocks"):
+        read_alto(alto)
+    with pytest.warns(UserWarning, match="no logical structMap"):
+        page = read_mets(NLS / "135908743-mets.xml", page=0, level="line")
+    assert page.texts == read_alto(alto, level="line").texts   # the local ALTO, not the remote XML
+    assert len(page) == 237 and page.image_size == (2789, 4333)

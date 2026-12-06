@@ -274,8 +274,8 @@ def write_alto(
     - ALTO has no tables, so a table (:attr:`TextRegions.is_table`) is a
       ``TextBlock`` holding the table as CSV, one ``TextLine`` per row,
       with a warning.
-    - Non-text regions become ``Illustration``\\ s
-      (``GraphicalElement`` for the class ``graphical_element``).
+    - Non-text regions become ``Illustration``\\ s. (ALTO's
+      ``GraphicalElement`` is a separator, which is not a region.)
     - Classes become ``LayoutTag``\\ s, and SSUs ``StructureTag``\\ s with
       ``TYPE="ssu"``, both referenced from ``TAGREFS``.
     - A region that is not a rectangle gets a ``<Shape><Polygon>`` as well
@@ -342,10 +342,7 @@ def write_alto(
         poly = regions.polygons[i]
         x0, y0 = poly.min(axis=0)
         x1, y1 = poly.max(axis=0)
-        if is_text[i]:
-            element = "TextBlock"
-        else:
-            element = "GraphicalElement" if labels[i] == "graphical_element" else "Illustration"
+        element = "TextBlock" if is_text[i] else "Illustration"
         attrs = {"ID": ids[i], "HPOS": _num(x0), "VPOS": _num(y0),
                  "WIDTH": _num(x1 - x0), "HEIGHT": _num(y1 - y0)}
         refs = [class_tags[labels[i]]] if labels[i] is not None else []

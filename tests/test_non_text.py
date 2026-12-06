@@ -72,10 +72,11 @@ ALTO = _alto(
 class TestAlto:
     def test_illustrations_included(self):
         page = read_alto(ALTO)
-        assert page.ids == ["TB1", "IL1", "IL2", "GE1"]
-        assert page.labels == ["body", "illustration", "photo", "graphical_element"]
-        assert page.is_text == [True, False, False, False]
-        assert page.texts == ["words", "", "", ""]
+        # GE1, a GraphicalElement, is a separator in ALTO, so not a region
+        assert page.ids == ["TB1", "IL1", "IL2"]
+        assert page.labels == ["body", "illustration", "photo"]
+        assert page.is_text == [True, False, False]
+        assert page.texts == ["words", "", ""]
 
     def test_text_only_and_lines(self):
         assert read_alto(ALTO, text_only=True).ids == ["TB1"]
@@ -98,7 +99,7 @@ def test_mets_classes_illustrations(tmp_path):
 </mets>""")
     page = read_mets(tmp_path / "mets.xml")
     # TAGREFS first, then the METS div TYPE, then the non-text kind
-    assert page.labels == ["body", "ILLUSTRATION", "photo", "graphical_element"]
+    assert page.labels == ["body", "ILLUSTRATION", "photo"]
     assert page.reading_order == [[0, 1]]
     assert read_mets(tmp_path / "mets.xml", text_only=True).ids == ["TB1"]
 
