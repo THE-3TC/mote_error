@@ -126,6 +126,8 @@ Each format has a named converter. Nothing is auto-detected, because an `(N, 4)`
 | An SSU id map | `GroundTruth.from_ssu_map(ssu_map)` |
 | A character table (the bundled datasets) | `GroundTruth.from_char_table(...)` for regions, `GroundTruthChars.from_char_table(...)` for characters |
 | Character positions as arrays | `GroundTruthChars.from_positions(chars, xs, ys, ssu_ids, image_size=(w, h))` |
+| PAGE XML (Transkribus, OCR-D, eScriptorium) | `read_page_xml(path)`, then `.to_predictions()`, `.to_ground_truth(...)`, `.texts` |
+| ALTO XML (Tesseract, ABBYY, Kraken) | `read_alto(path)`, with the same methods |
 
 ```python
 from ultralytics import YOLO
@@ -137,13 +139,40 @@ preds = Predictions.from_ultralytics(model.predict("page_3.png")[0])
 print(mote(gt, preds))
 ```
 
+### PAGE and ALTO files
+
+PAGE and ALTO hold regions and their text together, so one file serves every metric:
+
+```python
+from mote_error import read_alto, read_page_xml, tag_ssus, mote, cev
+
+ocr = read_alto("ocr/page_0001.xml")                  # a pipeline's output
+gt = read_page_xml("gt/page_0001.xml")                # ground truth
+
+preds = ocr.to_predictions()
+print(mote(gt.to_ground_truth(tag_ssus(gt)), preds))
+print(cev(gt.texts, ocr.texts, preds=preds))
+```
+
+- `level` sets what counts as one region: `"region"` (PAGE `TextRegion`, ALTO `TextBlock`; the default), `"line"` or `"word"`.
+- Each region's text comes from the finest level that has text, so words win over a line's own text. With several PAGE readings, the highest `conf` wins, then `index="1"`; pass `reading=2` for a specific index.
+- Regions keep their polygons. ALTO elements use their `<Shape><Polygon>` when present (written for curved and warped lines), otherwise their rectangle.
+- **ALTO units.** Files in pixels need nothing extra. Files in `mm10` or `inch1200` need `image_size=(width, height)`, the scan's size in pixels; the scale comes from the `<Page>` dimensions, or from `dpi=` if the file has none.
+- **Multi-page ALTO.** A file holding several `<Page>`s (as Tesseract writes for a multi-page TIFF or PDF) raises an error rather than silently reading one: pass `page=i` (from 0), or use `read_alto_pages(path)` for a list with one entry per page.
+
+**SSUs from the file.** `tag_ssus(page)` infers one SSU id per region when the file does not state them. Two regions share an SSU when they have the same class, are consecutive in reading order, and the second sits directly below the first (overlapping it horizontally, with a vertical gap of at most `max_gap`, 1% of the page height by default). A change of class, a column break or a gap starts a new SSU. Two articles with no heading between them, whose paragraphs touch, become one SSU, since nothing in the file separates them. The result is a plain list, so you can check or correct it before `to_ground_truth`.
+
+Classes are only ever the ones the file states: the PAGE `type` of each `TextRegion`, or for ALTO the `LABEL` of the tag an element's `TAGREFS` points to. Only whether two classes are equal matters, so any vocabulary works. A file without classes raises an error rather than having them guessed.
+
+SSU ids already in a file are read directly: `page.custom("structure", "id")` for PAGE `custom` attributes (`structure {type:ssu; id:3;}`), or `page.attribute("SSU")` for any XML attribute. Any labels work as `ssu_ids`; regions sharing a label share an SSU.
+
 **Ground truth needs SSU ids.** An SSU groups the regions whose text belongs together, such as a headline and its article. If your annotations have no SSU field, each region is treated as its own SSU and you get a warning. MOTe still works, but a prediction spanning two regions that belong together counts as Trespass. Pass `ssu_ids="per_region"` to make that choice explicit and silence the warning.
 
 Predictions made at a different resolution from the ground truth are rescaled automatically, as long as the converter knows their image size. The Ultralytics, YOLO, COCO and mask converters record it; for `from_boxes`, pass `image_size` when it differs from the ground truth.
 
 ## The MOTe error
 
-`mote(gt, preds)` returns a `MOTeResult`: read `.mote`, `.missing`, `.overlap`, `.trespass` and `.excess`, draw it with `.plot(image)`, or pass `per_class=True` for the class-level interaction matrices in `.per_class`. When both sides are boxes MOTe is computed exactly without rasterising; otherwise both are drawn onto a shared canvas whose longest side is `max_canvas` pixels (2000 by default). A page with no SSUs has Missing, Overlap and Trespass of 0.
+`mote(gt, preds)` returns a `MOTeResult`: read `.mote`, `.missing`, `.overlap`, `.trespass` and `.excess`, draw it with `.plot(image)`, or pass `per_class=True` for the class-level interaction matrices in `.per_class`. When both sides are boxes MOTe is computed exactly without rasterising; otherwise both are drawn onto a shared canvas whose longest side is `max_canvas` pixels (2000 by default). A pixel is filled when its centre lies inside a shape, for boxes and polygons alike, so a rectangle scores the same either way. (Some tools, such as PIL, also fill the pixels a polygon's edge passes through; masks drawn that way come out about a pixel larger all round.) A page with no SSUs has Missing, Overlap and Trespass of 0.
 
 For an alternative visual overview of what the different elements of the MOTe error mean please see [`notebooks/metrics_exploration.py`](notebooks/metrics_exploration.py).
 

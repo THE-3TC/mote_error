@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+import math
+
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -18,6 +20,16 @@ from mote_error.types import Label, MaskInstance, RegionPixels
 
 BBox = Dict[str, Any]
 
+
+
+def pixel_edge(v: float) -> int:
+    """The pixel index where a box edge at ``v`` falls under the pixel-centre rule.
+
+    Pixel ``i`` lies inside ``[a, b)`` when its centre ``i + 0.5`` does, so it
+    spans indices ``pixel_edge(a)`` to ``pixel_edge(b) - 1``. Polygons are
+    filled by the same rule, so a rectangle gives the same pixels either way.
+    """
+    return int(math.ceil(v - 0.5))
 
 def compute_canvas(src_w: int, src_h: int, max_dim: int = 2000) -> Tuple[int, int]:
     """Compute an evaluation canvas size by scaling the longest side to ``max_dim``.
@@ -67,10 +79,10 @@ def scale_box_xywh(
         A tuple ``(x1, y1, x2, y2)`` of rounded integer pixel coordinates in
         XYXY format.
     """
-    x1 = int(round(float(box["x"]) * scale_x))
-    y1 = int(round(float(box["y"]) * scale_y))
-    x2 = int(round((float(box["x"]) + float(box["width"])) * scale_x))
-    y2 = int(round((float(box["y"]) + float(box["height"])) * scale_y))
+    x1 = pixel_edge(float(box["x"]) * scale_x)
+    y1 = pixel_edge(float(box["y"]) * scale_y)
+    x2 = pixel_edge((float(box["x"]) + float(box["width"])) * scale_x)
+    y2 = pixel_edge((float(box["y"]) + float(box["height"])) * scale_y)
     return x1, y1, x2, y2
 
 
@@ -236,10 +248,10 @@ def boxes_to_region_pixels(
 
     for idx, box in enumerate(boxes):
         rid = int(box[region_id_key]) if region_id_key is not None else idx
-        x1 = int(round(float(box["x"]) * scale))
-        y1 = int(round(float(box["y"]) * scale))
-        x2 = int(round((float(box["x"]) + float(box["width"])) * scale))
-        y2 = int(round((float(box["y"]) + float(box["height"])) * scale))
+        x1 = pixel_edge(float(box["x"]) * scale)
+        y1 = pixel_edge(float(box["y"]) * scale)
+        x2 = pixel_edge((float(box["x"]) + float(box["width"])) * scale)
+        y2 = pixel_edge((float(box["y"]) + float(box["height"])) * scale)
         if x2 <= x1 or y2 <= y1:
             continue
         for py in range(y1, y2):

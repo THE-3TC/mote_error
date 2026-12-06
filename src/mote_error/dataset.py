@@ -658,7 +658,7 @@ class SpiritualistDataset:
     """Loader for the Spiritualist dataset with SSU-tagged Transkribus ALTO XML ground truth.
 
     Assumes SSU attributes have already been assigned to TextLine elements
-    (e.g. via ALTOSSUTagger). Each TextLine becomes one annotation.
+    (by scripts/legacy_ssu_taggers/alto_ssu_tagger.py). Each TextLine becomes one annotation.
     """
 
     def __init__(

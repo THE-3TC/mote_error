@@ -60,6 +60,7 @@ def test_top_level_is_small():
     assert set(mote_error.__all__) == {
         "mote", "cpe", "cev", "GroundTruth", "GroundTruthChars", "Predictions",
         "MOTeResult", "CPEResult", "CEVResult", "MaskInstance",
+        "read_alto", "read_alto_pages", "read_page_xml", "TextRegions", "tag_ssus",
         "load_limerick_example", "reconstruct_text",
     }
     for name in core.__all__:
@@ -126,6 +127,11 @@ class TestMote:
         assert polys.route == "masks"
         assert polys.canvas_size == core.compute_canvas(*size)
         assert polys.mote == pytest.approx(boxes.mote, abs=0.01)
+        # rectangles drawn as polygons cover exactly the rasterised boxes' pixels
+        cw, ch = core.compute_canvas(*size)
+        raster = core.mote(core.boxes_to_gt_ssu_map(core.extract_ssu_boxes(chars), *size, cw, ch),
+                           core.boxes_to_pred_masks(load_limerick_example()[2], *size, cw, ch))
+        assert polys.mote == pytest.approx(raster.mote, abs=1e-12)
 
     def test_predictions_in_another_frame(self, limerick):
         chars, _, _, xywh, (w, h) = limerick
@@ -512,3 +518,14 @@ class TestHints:
             mote(limerick[0], Predictions.from_boxes(GT_XYWH, "xywh"))
         with pytest.raises(TypeError, match="GroundTruthChars is for cpe"):
             mote(chars_two(), Predictions.from_boxes(GT_XYWH, "xywh"))
+
+
+def test_polygon_fill_matches_boxes():
+    """A rectangle drawn as a polygon covers exactly the box route's pixels."""
+    from mote_error.inputs import _fill_polygon, _paint_box
+
+    for x, y, w, h in [(10.3, 10.7, 80.2, 40.4), (0, 0, 200, 100), (5.5, 2.5, 30, 7)]:
+        box = np.zeros((100, 200), dtype=bool)
+        _paint_box(box, np.array([x, y, w, h]), 1, 1, True)
+        poly = _fill_polygon(np.array([[x, y], [x + w, y], [x + w, y + h], [x, y + h]]), (200, 100))
+        assert (box == poly).all()

@@ -15,7 +15,8 @@ the rest when people ask.
 - [x] `cev` takes per-region strings, aligned with `preds`, or one string per
       page. It raises on mismatched lengths, unlike `spacer_decomp`, whose
       `zip` drops the extra regions.
-- [ ] PAGE / ALTO readers that return `(Predictions, texts)`.
+- [x] PAGE / ALTO readers: `read_page_xml` and `read_alto` return `TextRegions`
+      (`.to_predictions()`, `.to_ground_truth()`, `.texts`).
   - `level="region" | "line" | "word"` (`TextRegion` / `TextBlock` by default).
     This setting exists only for formats with a region hierarchy.
   - ALTO units are read from `MeasurementUnit`. For `mm10` / `inch1200`,
@@ -23,6 +24,16 @@ the rest when people ask.
     dimensions. Document this briefly.
   - Multiple readings: highest confidence first, then `index="1"`, or an index
     the user names.
+- [x] One SSU tagger for every reader: `tag_ssus(page)`. Same class,
+      consecutive in reading order and stacked with a small gap means same SSU.
+      Classes come only from the file (PAGE `type`, ALTO `TAGREFS`); an error
+      otherwise. The old heuristic PAGE and ALTO taggers moved to
+      `scripts/legacy_ssu_taggers`.
+- [x] Multi-page ALTO (`page=`, `read_alto_pages`), ALTO `<Shape>` polygons,
+      repeated `custom` keys.
+- [x] Pixel-centre rasterisation for polygons and boxes alike.
+- [ ] METS reader: the logical structure map lists articles by ALTO block ID,
+      which gives semantic units directly.
 - [ ] Docs site, organised by what data you have (regions only, or character
       positions too).
 
@@ -38,4 +49,6 @@ the rest when people ask.
 - [ ] MOTe for natural scenes: `GroundTruth.from_coco_panoptic` and a docs page.
       Keep `GroundTruth` free of document-only fields so this stays a converter
       addition.
+- [ ] Writing SSU ids back into PAGE / ALTO files, for review in Transkribus
+      or eScriptorium.
 - [ ] Recipes for OCR engines (Tesseract, EasyOCR) as docs examples, not code.

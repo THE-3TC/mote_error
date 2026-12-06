@@ -27,8 +27,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image
 
+from mote_error.adapters import pixel_edge
 from mote_error.types import Label, MaskInstance, RegionChars
 
 ImageSize = Tuple[int, int]  # (width, height)
@@ -138,19 +139,50 @@ def _as_polygon(points: Any) -> np.ndarray:
     return arr
 
 
+def _fill_polygon(poly: np.ndarray, canvas: ImageSize) -> np.ndarray:
+    """Pixels whose centre lies inside ``poly`` (even-odd rule).
+
+    Pixel ``(i, j)`` covers ``[i, i+1) x [j, j+1)`` and is filled when its
+    centre ``(i+0.5, j+0.5)`` is inside, so a rectangle fills exactly the
+    pixels the box route does, unlike PIL, which also fills boundary pixels.
+    """
+    cw, ch = canvas
+    out = np.zeros((ch, cw), dtype=bool)
+    y_lo = max(0, int(np.floor(poly[:, 1].min() - 0.5)))
+    y_hi = min(ch, int(np.ceil(poly[:, 1].max() - 0.5)) + 1)
+    if y_hi <= y_lo:
+        return out
+    rows = np.arange(y_lo, y_hi)
+    cy = rows + 0.5
+    x0, y0 = poly[:, 0], poly[:, 1]
+    x1, y1 = np.roll(x0, -1), np.roll(y0, -1)
+    # edges crossing each row's centre line, half-open in y so vertices count once
+    crosses = (y0[None, :] <= cy[:, None]) != (y1[None, :] <= cy[:, None])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        xs = x0 + (cy[:, None] - y0) * (x1 - x0) / (y1 - y0)
+    xs = np.sort(np.where(crosses, xs, np.inf), axis=1)
+    # +1 where a span starts, -1 where it ends: pixel i is in [a, b) when a <= i + 0.5 < b
+    starts = np.clip(np.ceil(xs - 0.5), 0, cw)
+    sign = np.where(np.arange(xs.shape[1]) % 2 == 0, 1, -1)
+    valid = np.isfinite(xs)
+    diff = np.zeros((len(rows), cw + 1), dtype=np.int32)
+    r, k = np.nonzero(valid)
+    np.add.at(diff, (r, starts[r, k].astype(int)), sign[k])
+    out[y_lo:y_hi] = np.cumsum(diff[:, :cw], axis=1) > 0
+    return out
+
+
 def _rasterise(shape: Shape, src: ImageSize, canvas: ImageSize) -> np.ndarray:
     """Draw one shape, given in the ``src`` pixel frame, onto a ``canvas`` mask."""
     kind, data = shape
     cw, ch = canvas
     sx, sy = cw / src[0], ch / src[1]
     if kind == "polygons":
-        img = Image.new("1", (cw, ch), 0)
-        draw = ImageDraw.Draw(img)
+        out = np.zeros((ch, cw), dtype=bool)
         for poly in data:
             if len(poly) >= 3:
-                pts = [(float(x) * sx, float(y) * sy) for x, y in poly]
-                draw.polygon(pts, fill=1)
-        return np.array(img, dtype=bool)
+                out |= _fill_polygon(np.asarray(poly, dtype=np.float64) * [sx, sy], (cw, ch))
+        return out
     if kind == "rle":
         from pycocotools import mask as mask_utils
 
@@ -174,12 +206,12 @@ def _box_shape(box: np.ndarray) -> Shape:
 
 
 def _paint_box(canvas: np.ndarray, box: np.ndarray, sx: float, sy: float, value: Any) -> None:
-    """Fill an xywh box (source pixels) on a canvas, matching boxes_to_* rounding."""
+    """Fill an xywh box (source pixels) on a canvas, by the pixel-centre rule."""
     ch, cw = canvas.shape
-    x1 = max(0, min(cw, int(round(box[0] * sx))))
-    y1 = max(0, min(ch, int(round(box[1] * sy))))
-    x2 = max(0, min(cw, int(round((box[0] + box[2]) * sx))))
-    y2 = max(0, min(ch, int(round((box[1] + box[3]) * sy))))
+    x1 = max(0, min(cw, pixel_edge(box[0] * sx)))
+    y1 = max(0, min(ch, pixel_edge(box[1] * sy)))
+    x2 = max(0, min(cw, pixel_edge((box[0] + box[2]) * sx)))
+    y2 = max(0, min(ch, pixel_edge((box[1] + box[3]) * sy)))
     if x2 > x1 and y2 > y1:
         if canvas.dtype == bool:
             canvas[y1:y2, x1:x2] = value

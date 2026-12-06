@@ -19,6 +19,7 @@ import collections
 
 from mote_error.types import GTBoxes, MaskInstance, MOTeComponents
 from mote_error.adapters import calculate_intersection_area as _calculate_intersection_area
+from mote_error.adapters import pixel_edge
 from mote_error._core import (
     _as_pred_masks,
     _check_gt_map,
@@ -497,10 +498,10 @@ def _create_mask(
 
     for box in boxes:
         # Convert to integer coordinates with clamping
-        x1 = max(0, int(round(box["x"])))
-        y1 = max(0, int(round(box["y"])))
-        x2 = min(width, int(round(box["x"] + box["width"])))
-        y2 = min(height, int(round(box["y"] + box["height"])))
+        x1 = max(0, pixel_edge(box["x"]))
+        y1 = max(0, pixel_edge(box["y"]))
+        x2 = min(width, pixel_edge(box["x"] + box["width"]))
+        y2 = min(height, pixel_edge(box["y"] + box["height"]))
 
         if x2 > x1 and y2 > y1:
             mask[y1:y2, x1:x2] += 1

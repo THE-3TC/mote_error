@@ -7,7 +7,7 @@ PP-DocLayout-L) on the Spiritualist evaluation set using SSU-tagged ALTO XML
 ground truth and computes comparative MOTe metrics.
 
 The ALTO XML files in the ground truth directory are expected to have SSU
-attributes already assigned to TextLine elements (e.g. via ALTOSSUTagger).
+attributes already assigned to TextLine elements (by scripts/legacy_ssu_taggers/alto_ssu_tagger.py).
 """
 
 import sys

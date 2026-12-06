@@ -87,7 +87,6 @@ from mote_error.dataset import (
     chars_to_region_chars,
     reconstruct_text,
 )
-from mote_error.alto_ssu_tagger import ALTOSSUTagger, assign_alto_ssu
 
 __all__ = [
     # MOTe
@@ -116,5 +115,4 @@ __all__ = [
     # Example data and helpers
     "load_limerick_example", "extract_ssu_boxes", "extract_line_boxes", "extract_word_boxes",
     "chars_to_region_chars", "reconstruct_text",
-    "ALTOSSUTagger", "assign_alto_ssu",
 ]
