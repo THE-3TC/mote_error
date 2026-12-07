@@ -82,3 +82,6 @@ logs/
 
 #Allow for assets folder to be tracked
 !src/mote_error/assets/**
+# Docs: figures made at build time, and the built site
+docs/images/generated/
+site/

@@ -18,6 +18,8 @@ from mote_error import (
     tag_ssus,
     write_alto,
     write_page_xml,
+    words_to_chars,
+    GroundTruthChars,
 )
 
 etree = pytest.importorskip("lxml.etree")
@@ -221,40 +223,6 @@ class TestConversion:
         assert len(set(back.ssu_ids)) == 3
 
 
-HNLA = Path(__file__).resolve().parent.parent / "data" / "HNLA2013_gt"
-
-
-@pytest.mark.skipif(not HNLA.exists(), reason="HNLA2013 data not present")
-def test_hnla_pages_convert_validly():
-    import warnings
-    files = sorted(HNLA.glob("*.xml"))[:10]
-    for f in files:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            page = read_page_xml(f)
-        xml = write_page_xml(page)
-        valid_page(xml)
-        back = read_page_xml(xml)
-        assert back.labels == page.labels and back.is_text == page.is_text and back.ids == page.ids
-        assert back.texts == page.texts
-        if page.reading_order is not None:  # groups kept; each region in its first group only
-            seen, expected = set(), []
-            for g in page.reading_order:
-                g = [i for i in g if i not in seen]
-                seen.update(g)
-                if g:
-                    expected.append(g)
-            assert back.reading_order == expected
-        valid_alto(write_alto(page))
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")              # HNLA classes are not mapped here
-            dcl = read_doclang(write_doclang(page))      # DocLang is written in reading order
-        order = list(dict.fromkeys([i for g in (page.reading_order or []) for i in g] + list(range(len(page)))))
-        assert dcl.labels == [page.labels[i] for i in order]
-        assert dcl.texts == [page.texts[i] for i in order]
-        assert dcl.is_text == [page.is_text[i] for i in order]
-
-
 def test_page_ssus_are_native_labels(page):
     from dataclasses import replace
     xml = write_page_xml(replace(page, ssu_ids=["art 1; {x}", 2, 3, 4, None]))
@@ -376,3 +344,222 @@ class TestDocLang:
             write_doclang(page, elements={"heading": "title"})
         with pytest.raises(ValueError, match="holds no text"):
             write_doclang(page, elements={**ELEMENTS, "plain text": "picture"})
+
+
+# ---------------------------------------------------------------------------
+# Positioned words: write_alto(words=...), parent links, words_to_chars
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def blocks():
+    # A heading, a picture and a paragraph; the paragraph's box is larger than its words
+    return TextRegions.from_dataframe(pd.DataFrame([
+        dict(x=90, y=40, width=180, height=40, text="THE NEWS", **{"class": "heading"}, ssu_id="s1"),
+        dict(x=300, y=40, width=80, height=80, text="", **{"class": "picture"}, ssu_id=None, is_text=False),
+        dict(x=90, y=90, width=200, height=60, text="It was. mill", **{"class": "text"}, ssu_id="s2"),
+    ]), image_size=(400, 300))
+
+
+@pytest.fixture
+def words():
+    return pd.DataFrame([
+        dict(text="THE", x=100, y=50, width=60, height=20, region_index=0, line_index=0),
+        dict(text="NEWS", x=170, y=50, width=80, height=20, region_index=0, line_index=0),
+        dict(text="It", x=100, y=100, width=20, height=15, region_index=2, line_index=1),
+        dict(text="was.", x=130, y=100, width=40, height=15, region_index=2, line_index=1),
+        dict(text="mill", x=100, y=120, width=40, height=15, region_index=2, line_index=2),
+    ])
+
+
+class TestAltoWords:
+    def test_valid_and_reads_back_at_every_level(self, blocks, words):
+        xml = write_alto(blocks, words=TextRegions.from_dataframe(words))
+        valid_alto(xml)
+        w = read_alto(xml, level="word")
+        assert w.texts == list(words.text)
+        assert np.allclose(w.to_predictions().bounding_boxes(), words[["x", "y", "width", "height"]].to_numpy())
+        assert w.region_index == [0, 0, 2, 2, 2] and w.line_index == [0, 0, 1, 1, 2]
+        lines = read_alto(xml, level="line")
+        assert lines.texts == ["THE NEWS", "It was.", "mill"] and lines.region_index == [0, 2, 2]
+        assert np.allclose(lines.to_predictions().bounding_boxes()[1], [100, 100, 70, 15])  # union of its words
+        r = read_alto(xml)
+        assert r.labels == ["heading", "picture", "text"] and r.ssu_ids == ["s1", None, "s2"]
+        assert r.is_text == [True, False, True]
+        assert np.allclose(r.to_predictions().bounding_boxes()[2], [90, 90, 200, 60])  # its own box
+
+    def test_round_trip(self, blocks, words):
+        xml = write_alto(blocks, words=TextRegions.from_dataframe(words))
+        again = write_alto(read_alto(xml), words=read_alto(xml, level="word"))
+        strip = lambda x: x.split("</Description>")[1]  # noqa: E731  (the processing time differs)
+        assert strip(again) == strip(xml)
+
+    def test_regions_without_words_keep_their_text(self, blocks, words):
+        xml = write_alto(blocks, words=TextRegions.from_dataframe(words[words.region_index == 0]))
+        assert read_alto(xml).texts == ["THE NEWS", "", "It was. mill"]
+        with pytest.warns(UserWarning, match="3 String elements have no position"):
+            assert read_alto(xml, level="word").region_index == [0, 0]  # the rest have no boxes
+
+    def test_differing_text_warns(self, blocks, words):
+        words = words.assign(text=["THE", "NEWS", "It", "was", "mill"])
+        with pytest.warns(UserWarning, match="text differs from their words"):
+            write_alto(blocks, words=TextRegions.from_dataframe(words))
+
+    def test_words_need_parents(self, blocks, words):
+        with pytest.raises(ValueError, match="region_index and line_index"):
+            write_alto(blocks, words=TextRegions.from_dataframe(words.drop(columns="line_index")))
+
+    @pytest.mark.parametrize("change, match", [
+        (dict(region_index=1), "not a text region"),
+        (dict(region_index=7), "out of range"),
+        (dict(line_index=0), "has words in regions 0 and 2"),
+    ])
+    def test_bad_parents(self, blocks, words, change, match):
+        for k, v in change.items():
+            words.loc[4, k] = v
+        with pytest.raises(ValueError, match=match):
+            write_alto(blocks, words=TextRegions.from_dataframe(words))
+
+    def test_dataframe_round_trip_keeps_parents(self, words):
+        w = TextRegions.from_dataframe(words)
+        assert w.level == "word"
+        back = TextRegions.from_dataframe(w.to_dataframe())
+        assert back.region_index == w.region_index and back.line_index == w.line_index
+        assert "region_index" not in TextRegions.from_dataframe(words.drop(
+            columns=["region_index", "line_index"])).to_dataframe().columns
+
+
+class TestPageWords:
+    def test_valid_and_reads_back_at_every_level(self, blocks, words):
+        xml = write_page_xml(blocks, words=TextRegions.from_dataframe(words))
+        valid_page(xml)
+        w = read_page_xml(xml, level="word")
+        assert w.texts == list(words.text)
+        assert np.allclose(w.to_predictions().bounding_boxes(), words[["x", "y", "width", "height"]].to_numpy())
+        assert w.region_index == [0, 0, 2, 2, 2] and w.line_index == [0, 0, 1, 1, 2]
+        lines = read_page_xml(xml, level="line")
+        assert lines.texts == ["THE NEWS", "It was.", "mill"] and lines.region_index == [0, 2, 2]
+        assert np.allclose(lines.to_predictions().bounding_boxes()[1], [100, 100, 70, 15])  # union of its words
+        r = read_page_xml(xml)
+        assert r.labels == ["heading", "picture", "text"] and r.ssu_ids == ["s1", None, "s2"]
+        assert r.texts == ["THE NEWS", "", "It was.\nmill"]  # positioned lines, one per line
+        assert np.allclose(r.to_predictions().bounding_boxes()[2], [90, 90, 200, 60])  # its own box
+
+    def test_round_trip(self, blocks, words):
+        xml = write_page_xml(blocks, words=TextRegions.from_dataframe(words))
+        again = write_page_xml(read_page_xml(xml), words=read_page_xml(xml, level="word"))
+        strip = lambda x: x.split("</Metadata>")[1]  # noqa: E731  (the processing time differs)
+        assert strip(again) == strip(xml)
+
+    def test_regions_without_words_have_no_lines(self, blocks, words):
+        xml = write_page_xml(blocks, words=TextRegions.from_dataframe(words[words.region_index == 0]))
+        assert read_page_xml(xml).texts == ["THE NEWS", "", "It was. mill"]
+        assert read_page_xml(xml, level="word").region_index == [0, 0]
+
+    def test_differing_text_warns(self, blocks, words):
+        words = words.assign(text=["THE", "NEWS", "It", "was", "mill"])
+        with pytest.warns(UserWarning, match="text differs from their words"):
+            write_page_xml(blocks, words=TextRegions.from_dataframe(words))
+
+    def test_words_need_parents(self, blocks, words):
+        with pytest.raises(ValueError, match="region_index and line_index"):
+            write_page_xml(blocks, words=TextRegions.from_dataframe(words.drop(columns="line_index")))
+
+    def test_alto_to_page_keeps_words(self, blocks, words):
+        alto = write_alto(blocks, words=TextRegions.from_dataframe(words))
+        page = write_page_xml(read_alto(alto), words=read_alto(alto, level="word"))
+        for level in ("region", "line", "word"):
+            a, p_ = read_alto(alto, level=level), read_page_xml(page, level=level)
+            assert a.texts == p_.texts and a.region_index == p_.region_index
+
+
+class TestParentLinks:
+    def test_alto_counts_regions_as_a_region_read_does(self, blocks, words):
+        xml = write_alto(blocks, words=TextRegions.from_dataframe(words))
+        assert read_alto(xml, level="word").region_index == [0, 0, 2, 2, 2]
+        # without the illustration, the paragraph is the second region
+        assert read_alto(xml, level="word", text_only=True).region_index == [0, 0, 1, 1, 1]
+        assert len(read_alto(xml, text_only=True)) == 2
+
+    def test_page_xml(self):
+        def box(x, y, w, h):
+            return f'<Coords points="{x},{y} {x + w},{y} {x + w},{y + h} {x},{y + h}"/>'
+        xml = f"""<?xml version="1.0"?>
+<PcGts xmlns="http://schema.primaresearch.org/PAGE/gts/pagecontent/2019-07-15">
+<Page imageFilename="p.png" imageWidth="400" imageHeight="300">
+ <ImageRegion id="i1">{box(300, 40, 80, 80)}</ImageRegion>
+ <TextRegion id="r1">{box(90, 40, 200, 40)}
+  <TextLine id="l1">{box(100, 50, 150, 20)}
+   <Word id="w1">{box(100, 50, 60, 20)}<TextEquiv><Unicode>THE</Unicode></TextEquiv></Word>
+   <Word id="w2">{box(170, 50, 80, 20)}<TextEquiv><Unicode>NEWS</Unicode></TextEquiv></Word>
+  </TextLine>
+ </TextRegion>
+ <TextRegion id="r2">{box(90, 90, 200, 60)}
+  <TextLine id="l2">{box(100, 100, 70, 15)}
+   <Word id="w3">{box(100, 100, 70, 15)}<TextEquiv><Unicode>It</Unicode></TextEquiv></Word>
+  </TextLine>
+  <TextLine id="l3">{box(100, 120, 40, 15)}
+   <Word id="w4">{box(100, 120, 40, 15)}<TextEquiv><Unicode>mill</Unicode></TextEquiv></Word>
+  </TextLine>
+ </TextRegion>
+</Page></PcGts>"""
+        w = read_page_xml(xml, level="word")
+        assert w.texts == ["THE", "NEWS", "It", "mill"]
+        assert w.region_index == [1, 1, 2, 2] and w.line_index == [0, 0, 1, 2]
+        assert read_page_xml(xml, level="word", text_only=True).region_index == [0, 0, 1, 1]
+        assert read_page_xml(xml, level="line").region_index == [1, 2, 2]
+        assert read_page_xml(xml).region_index is None
+
+
+class TestWordsToChars:
+    def test_table(self, blocks, words):
+        w = TextRegions.from_dataframe(words)
+        chars = words_to_chars(w, blocks)
+        assert "".join(chars.char) == "THENEWSItwas.mill"
+        assert list(chars.char_order) == list(range(len(chars)))
+        assert chars.word_index.nunique() == 5 and set(chars.region_index) == {0, 2}
+        assert list(chars.drop_duplicates("ssu_id").ssu_label) == ["s1", "s2"]
+        assert list(chars.drop_duplicates("ssu_id").ssu_class) == ["heading", "text"]
+        for j, g in chars.groupby("word_index"):  # each word's characters tile its box exactly
+            r = words.iloc[j]
+            assert np.isclose(g.x.min(), r.x) and np.isclose((g.x + g.width).max(), r.x + r.width)
+            assert np.isclose(g.width.sum(), r.width) and (g.height == r.height).all()
+
+    def test_times_roman_widths(self, blocks, words):
+        w = TextRegions.from_dataframe(words)
+        tr, un = words_to_chars(w, blocks), words_to_chars(w, blocks, widths="uniform")
+        s = tr[tr.word_index == 3].set_index("char").width  # "was."
+        assert np.allclose(un[un.word_index == 3].width, 10)  # 40 px shared four ways
+        assert s["."] < s["a"] < s["w"] and np.isclose(s["."] / s["a"], 250 / 444)
+        caps = tr[tr.word_index == 0].width.to_numpy()  # T, H, E
+        assert np.allclose(caps / caps.sum(), np.array([611, 722, 611]) / 1944)
+
+    def test_own_widths_and_accents(self, blocks, words):
+        words.loc[2, "text"] = "Ié"  # é takes e's width
+        chars = words_to_chars(TextRegions.from_dataframe(words), blocks, widths={"I": 444})
+        w = chars[chars.word_index == 2].width.to_numpy()
+        assert np.isclose(w[0], w[1])
+
+    def test_from_a_dataframe_with_its_own_ssus(self, words):
+        chars = words_to_chars(words.assign(ssu_id=["a", "a", "b", "b", "b"], **{"class": "text"}))
+        assert list(chars.drop_duplicates("ssu_id").ssu_label) == ["a", "b"]
+
+    def test_from_alto_and_scored(self, blocks, words):
+        xml = write_alto(blocks, words=TextRegions.from_dataframe(words))
+        chars = words_to_chars(read_alto(xml, level="word"), read_alto(xml))
+        assert chars.ssu_label.tolist()[0] == "s1"
+        gtc = GroundTruthChars.from_char_table(chars, image_size=(400, 300))
+        assert len(gtc.chars.tokens) == len(chars)
+
+    def test_without_ssus_each_region_is_one(self, words):
+        with pytest.warns(UserWarning, match="each of their regions is its own SSU"):
+            chars = words_to_chars(words)
+        assert list(chars.groupby("region_index").ssu_id.first()) == [1, 2]
+
+    def test_errors(self, blocks, words):
+        with pytest.raises(ValueError, match="no SSU and no region"):
+            words_to_chars(words.drop(columns=["region_index", "line_index"]))
+        with pytest.raises(ValueError, match="no region_index"):
+            words_to_chars(words.drop(columns=["region_index", "line_index"]), blocks)
+        with pytest.raises(ValueError, match="widths"):
+            words_to_chars(words, blocks, widths="serif")

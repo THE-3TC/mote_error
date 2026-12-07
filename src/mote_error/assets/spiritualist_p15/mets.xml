@@ -1,0 +1,122 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<mets:mets xmlns:mets="http://www.loc.gov/METS/" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.loc.gov/METS/ http://www.loc.gov/standards/mets/mets.xsd" LABEL="The Spiritualist, 3 December 1869, p. 15">
+  <mets:metsHdr>
+    <mets:agent ROLE="CREATOR" TYPE="OTHER" OTHERTYPE="SOFTWARE">
+      <mets:name>mote_error scripts/make_spiritualist_mets.py</mets:name>
+    </mets:agent>
+  </mets:metsHdr>
+  <mets:fileSec>
+    <mets:fileGrp USE="IMAGE">
+      <mets:file ID="IMG00001" MIMETYPE="image/jpeg">
+        <mets:FLocat LOCTYPE="URL" xlink:href="spiritualist_p15.jpg" />
+      </mets:file>
+    </mets:fileGrp>
+    <mets:fileGrp USE="ALTO">
+      <mets:file ID="ALTO00001" MIMETYPE="text/xml">
+        <mets:FLocat LOCTYPE="URL" xlink:href="ground_truth.xml" />
+      </mets:file>
+    </mets:fileGrp>
+  </mets:fileSec>
+  <mets:structMap TYPE="PHYSICAL">
+    <mets:div TYPE="ISSUE" LABEL="No. 2, 3 December 1869">
+      <mets:div ID="PHYS_0001" TYPE="PAGE" ORDER="1" ORDERLABEL="15">
+        <mets:fptr FILEID="IMG00001" />
+        <mets:fptr FILEID="ALTO00001" />
+      </mets:div>
+    </mets:div>
+  </mets:structMap>
+  <mets:structMap TYPE="LOGICAL">
+    <mets:div ID="LOG_0000" TYPE="ISSUE">
+      <mets:div ID="LOG_0001" TYPE="ARTICLE" LABEL="Facts for Non-Spiritualists">
+        <mets:div ID="LOG_0001_01" TYPE="SECTION" LABEL="Facts for Non-Spiritualists">
+          <mets:fptr>
+            <mets:seq>
+              <mets:area FILEID="ALTO00001" BEGIN="block_4" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_5" BETYPE="IDREF" />
+            </mets:seq>
+          </mets:fptr>
+        </mets:div>
+        <mets:div ID="LOG_0001_02" TYPE="SECTION" LABEL="Evidence that Spiritualism deserves investigation">
+          <mets:fptr>
+            <mets:seq>
+              <mets:area FILEID="ALTO00001" BEGIN="block_6" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_7" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_8" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_9" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_10" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_11" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_12" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_13" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_14" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_15" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_16" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_17" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_18" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_19" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_20" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_21" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_22" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_23" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_24" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_25" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_26" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_27" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_28" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_29" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_30" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_31" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_32" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_33" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_34" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_35" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_36" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_37" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_38" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_39" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_40" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_41" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_42" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_43" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_44" BETYPE="IDREF" />
+            </mets:seq>
+          </mets:fptr>
+        </mets:div>
+        <mets:div ID="LOG_0001_03" TYPE="SECTION" LABEL="Mr. Home's affidavit">
+          <mets:fptr>
+            <mets:seq>
+              <mets:area FILEID="ALTO00001" BEGIN="block_45" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_46" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_47" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_48" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_49" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_50" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_51" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_52" BETYPE="IDREF" />
+            </mets:seq>
+          </mets:fptr>
+        </mets:div>
+        <mets:div ID="LOG_0001_04" TYPE="SECTION" LABEL="What is the use of Spiritualism?">
+          <mets:fptr>
+            <mets:seq>
+              <mets:area FILEID="ALTO00001" BEGIN="block_53" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_54" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_55" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_56" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_57" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_58" BETYPE="IDREF" />
+            </mets:seq>
+          </mets:fptr>
+        </mets:div>
+        <mets:div ID="LOG_0001_05" TYPE="SECTION" LABEL="How to form spirit circles">
+          <mets:fptr>
+            <mets:seq>
+              <mets:area FILEID="ALTO00001" BEGIN="block_59" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_60" BETYPE="IDREF" />
+              <mets:area FILEID="ALTO00001" BEGIN="block_61" BETYPE="IDREF" />
+            </mets:seq>
+          </mets:fptr>
+        </mets:div>
+      </mets:div>
+    </mets:div>
+  </mets:structMap>
+</mets:mets>

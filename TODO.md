@@ -51,7 +51,7 @@ the rest when people ask.
       to the formats' own tools.
 - [x] Slimmer core dependencies: plotnine (notebooks only) moved to
       `benchmarks`, `datasets` (DocLayNet loader only) to a `datasets` extra.
-- [ ] Check the readers against real files, kept as small fixtures: Docling
+- [x] Check the readers against real files, kept as small fixtures: Docling
       (DocLang), Tesseract (ALTO), Transkribus (PAGE), a Europeana newspaper
       (METS/ALTO), a real Ultralytics run. Details in the "Check ..." items in
       Later. Do this before building any further interfaces.
@@ -67,32 +67,49 @@ the rest when people ask.
         articles are still untested on real data. One issue's METS and one
         page's ALTO are in `tests/data/nls`.
   - [x] DocLang: real Granite Docling v2 output (The Spiritualist p. 15) reads
-        cleanly and lines up with the scan; in `tests/data/granite`. Not yet
-        checked: Docling's own (non-VLM) export, `.dclx` archives, multi-page.
+        cleanly and lines up with the scan; in `tests/data/granite`. Also run
+        over all 948 Granite v2 outputs for the Spiritualist (2B and 500M, 49
+        pages and 425 crops each, in TheSpiritualist `output/granite`): 930
+        read; the 16 failures are malformed XML from the model (bare `&`,
+        unclosed CDATA, mismatched tags). Inline formulas and list markers
+        read correctly. Not yet checked: Docling's own (non-VLM) export,
+        `.dclx` archives, multi-page.
   - [x] Tesseract 5.3 ALTO (same page): reads cleanly. Its column and
         section rules are `GraphicalElement`s, which ALTO defines as
         separators, so they are no longer read as regions (they were adding
         Overlap and Trespass). Not committed as a fixture (800 KB).
+  - [x] Ultralytics: a real YOLO detection run on p. 15 (CPU) goes through
+        `Predictions.from_ultralytics` cleanly, boxes in the image's frame.
 - [ ] Release 0.4.0: version bump, changelog, migration notes for cotescore and
       0.3 users.
+- [x] Word-level ground truth: readers record each word's block and line
+      (`region_index`, `line_index`), `write_alto(regions, words=...)` writes
+      positioned lines and words, and `words_to_chars` infers characters
+      (Times-Roman widths; checked against rendered pages in SpACER,
+      `measure_positional_cer_v2.py`). `write_alto_words` and
+      `read_alto_chars` were dropped before release.
+- [x] Positioned words and lines in PAGE too (`write_page_xml(..., words=)`),
+      as `write_alto` does; p. 15's ground truth round-trips through it.
+- [x] Bundled real page: `load_spiritualist_example()` (The Spiritualist p. 15,
+      hand-corrected word-level ALTO, Granite Docling and Tesseract output).
+- [x] Removed the three tests that read HNLA2013: its data stays out of tests.
 - [ ] Docs site, organised by what data you have (regions only, or character
       positions too).
 
 ## Later
 
-- [ ] Line-level DataFrames (one row per line, with its block): write real,
-      positioned `TextLine`s in PAGE and ALTO.
-- [ ] `read_doclang` is checked on one real Granite page only (spec v0.11 is
+- [ ] `read_doclang` is checked on Granite output only (spec v0.11 is
       pre-1.0 and may change): try Docling's own export and a `.dclx`.
-- [ ] Check `read_mets` against a real METS/ALTO issue (Europeana Newspapers,
-      BnL, ...). Tested only on a synthetic fixture so far.
+- [ ] Check `read_mets` against a real METS/ALTO issue with articles
+      (Europeana Newspapers, BnL, ...). So far: a synthetic fixture, the NLS
+      issue (no logical structMap), and our own METS around the p. 15 ground
+      truth (`assets/spiritualist_p15/mets.xml`, stories grouped by hand).
 - [ ] METS: `area` ranges (`BEGIN`...`END`), PAGE files linked from METS,
       `image_size` from the image fileGrp.
-- [ ] Confirm `cev(ignore_whitespace=True)` as the default. No whitespace stripping was found in
-      the repo's experiment code, so check whether it changes the published
-      numbers.
-- [ ] A real-library check of `Predictions.from_ultralytics` (only tested
-      against stand-in objects so far). The CPU YOLO example would do this.
+- [x] `cev(ignore_whitespace=True)` confirmed as the default: SpACER's
+      experiment code strips whitespace too, and character tables record none.
+      Text normalisation (case, NFKC, quotes, dashes) is left to the user
+      (e.g. stringalign); the paper's normaliser lives in the SpACER repo.
 - [ ] Maybe a table-structure metric (TEDS). It would need the readers to
       keep cell structure (spans, headers), which they now read only to lay
       out the CSV.

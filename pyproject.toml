@@ -46,6 +46,12 @@ dev = [
     "lxml>=6.2.1",
 ]
 
+docs = [
+    "zensical>=0.1.5; python_version >= '3.11'",  # reads mkdocs.yml; needs Python 3.11+
+    "mkdocstrings[python]>=0.26",
+    "matplotlib>=3.7",
+]
+
 benchmarks = [
     "torch>=2.5.1",
     "torchvision>=0.20.1",

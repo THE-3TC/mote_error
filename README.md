@@ -128,6 +128,7 @@ Each format has a named converter. Nothing is auto-detected, because an `(N, 4)`
 | Character positions as arrays | `GroundTruthChars.from_positions(chars, xs, ys, ssu_ids, image_size=(w, h))` |
 | PAGE XML (Transkribus, OCR-D, eScriptorium) | `read_page_xml(path)`, then `.to_predictions()`, `.to_ground_truth(...)`, `.texts` |
 | ALTO XML (Tesseract, ABBYY, Kraken) | `read_alto(path)`, with the same methods |
+| Word boxes, no character positions (ALTO or PAGE at `level="word"`, or a DataFrame) | `words_to_chars(words, regions)`, then `GroundTruthChars.from_char_table(...)` |
 
 ```python
 from ultralytics import YOLO
@@ -195,6 +196,16 @@ write_doclang(list(pages.values()), "collection.dclx")   # all pages in one DocL
 Tables are written as their CSV text, not their cells: the writers are a convenience for saving results, and the format's own tools (Docling for DocLang, Transkribus or OCR-D for PAGE) handle full table structure. PAGE gets a `TableRegion` holding one `TextRegion` with the CSV, DocLang a plain `<table>` grid of `<fcel/>` cells, and ALTO, which has no tables, a `TextBlock` with one `TextLine` per row (with a warning). Any class mapped to `table` in DocLang is written this way.
 
 Classes outside PAGE's fixed list of `TextRegion` types are written as `type="other"` with the class in `custom`; any characters the `custom` syntax reserves (`{ } ; :` and `\`) are escaped as `\uXXXX`, as Transkribus does, and decoded on reading, so any class name round-trips. ALTO has no reading order beyond block order, so blocks are written in reading order. ALTO keeps text in `TextLine`s, but a region holds no line positions, so the writer gives its lines none rather than making them up. A newline in OCR text need not be a line on the page (most modern OCR is not diplomatic), so by default each block's text is one `TextLine` and newlines read back as spaces; pass `diplomatic_lines=True` when your newlines are the page's lines. PAGE keeps the text whole, newlines included, in each region's `TextEquiv`. DocLang has no lines either; a text whose newlines or repeated spaces DocLang would collapse is written in `<content>`, which keeps it exactly.
+
+**Word-level ground truth.** `write_alto(regions, path, words=words)` writes the text blocks from positioned words instead of their text: one `TextLine` per line, its box the union of its words', and one `String` per word with its box. Each word names its block and line in `words.region_index` and `words.line_index`. Files read at `level="word"` (ALTO or PAGE) have them already, so `write_alto(read_alto(f), out, words=read_alto(f, level="word"))` round-trips; from a DataFrame, give `region_index` (a position in `regions`) and `line_index` columns. Blocks keep their own box, class and SSU.
+
+**Characters from words.** CPE and the spatial CEV need each character's position, which word-level files do not record. `words_to_chars(words, regions)` infers them as its own, visible step: it shares each word's box among its characters in proportion to Times-Roman advance widths (a full stop narrow, an `m` wide; `widths="uniform"` splits evenly), and gives each word its block's SSU and class. On rendered pages with true character boxes, in five fonts none of them Times, this put 97% of character centres inside the true box, against 89% for an even split.
+
+```python
+from mote_error import read_alto, words_to_chars, GroundTruthChars
+regions, words = read_alto("gt.xml"), read_alto("gt.xml", level="word")
+gt_chars = GroundTruthChars.from_char_table(words_to_chars(words, regions), image_size=regions.image_size)
+```
 
 DocLang has its own element vocabulary, so `write_doclang` needs your classes mapped to it; names are never guessed:
 
@@ -295,7 +306,14 @@ from mote_error.dataset import (
 # Bundled toy example (no download required)
 from mote_error import load_limerick_example
 chars, image, pred_boxes = load_limerick_example()
+
+# Bundled real page: The Spiritualist, 3 Dec 1869, p. 15, with hand-corrected
+# word-level ground truth (ALTO) and Granite Docling and Tesseract output
+from mote_error import load_spiritualist_example
+ex = load_spiritualist_example()   # .image, .regions, .words, .chars, .predictions
 ```
+
+The Spiritualist page's model outputs were produced on the full-resolution colour scan; the bundled image is a smaller greyscale copy for display, so running a model on it will not reproduce them.
 
 ## Examples
 

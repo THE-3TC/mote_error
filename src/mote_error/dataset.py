@@ -7,7 +7,7 @@ NCSE v2.0 Dataset of OCR-Processed 19th Century English Newspapers.
 
 from importlib.resources import files, as_file
 from pathlib import Path
-from typing import Dict, List, Any, Optional, Sequence, Tuple
+from typing import Dict, List, Any, NamedTuple, Optional, Sequence, Tuple
 import re
 import json
 import logging
@@ -1176,3 +1176,146 @@ def load_limerick_example() -> Tuple[pd.DataFrame, np.ndarray, list]:
     image = np.array(Image.open(pkg / "limerick_image.png"))
     predictions = json.loads((pkg / "predictions.json").read_text())
     return chars, image, predictions
+
+
+_SPIRITUALIST_SCAN_WIDTH = 2479  # the scan's pixels, which the asset files use
+
+
+class SpiritualistExample(NamedTuple):
+    """The Spiritualist page bundled with mote_error; see :func:`load_spiritualist_example`."""
+
+    image: np.ndarray
+    regions: Any  # TextRegions
+    words: Any  # TextRegions
+    chars: pd.DataFrame
+    predictions: Dict[str, Any]  # name -> TextRegions
+    synthetic: Any  # Predictions
+    gt_text: Dict[int, str]  # SSU id (as in chars) -> its ground-truth text
+    ocr_on_gt: Dict[int, str]  # SSU id (as in chars) -> Tesseract's text
+    synthetic_ocr: List[str]  # Tesseract's text of each synthetic box
+
+
+def load_spiritualist_example(*, widths: Any = "times_roman") -> SpiritualistExample:
+    """Load a real newspaper page with word-level ground truth and two models' output.
+
+    *The Spiritualist*, 3 December 1869, p. 15: four columns of dense
+    Victorian newsprint, from the National Library of Scotland's open data
+    (No Known Copyright). The ground truth was corrected by hand, word by
+    word, against the page; it is stored as word-level ALTO
+    (``assets/spiritualist_p15/ground_truth.xml``), and the character
+    positions the character-level scores need are inferred from it here,
+    with :func:`~mote_error.words_to_chars`. Its blocks carry DocLang
+    classes (``text``, ``heading``, ``page_header``, ``list``) and SSUs
+    from :func:`~mote_error.tag_ssus`, which never joins across a column.
+
+    Everything is in the frame of the bundled image: greyscale, half the
+    scan's resolution (the files themselves are in the scan's 2479 x 3508
+    pixels, and are rescaled as they are read).
+
+    The result has:
+
+    - ``image``: the page, a 2-D uint8 array.
+    - ``regions``: the ground-truth blocks, a :class:`TextRegions` with
+      classes and SSUs.
+    - ``words``: the ground-truth words, each knowing its block and line.
+    - ``chars``: the character table, for
+      :meth:`GroundTruthChars.from_char_table`.
+    - ``predictions``: ``"granite_docling"`` (IBM Granite Docling, its
+      raw DocLang output) and ``"tesseract"`` (Tesseract 5.3.4, its ALTO
+      output), each a :class:`TextRegions` at region level with text.
+      Both were run on the full-resolution colour scan; run on the
+      bundled image, which is smaller and greyscale, they would do
+      differently, likely worse.
+    - ``synthetic``: a hand-made, deliberately flawed parse of the page, as
+      :class:`Predictions` (boxes). It is not a model's output: it is
+      there to show every MOTe failure, which the two models above make
+      only faintly. It misses the running head, two paragraphs of column 1
+      and the foot of column 4; detects part of column 1 twice (Overlap);
+      has a box across columns 2 and 3, joining two stories (Trespass),
+      and one across columns 3 and 4 over boxes already there (both); and
+      runs into the right margin and onto the blank strip below the text
+      (Excess). Its boxes, each with the flaw it shows, are in
+      ``assets/spiritualist_p15/synthetic_boxes.csv``.
+    - ``gt_text``: each SSU's ground-truth text, keyed by the SSU ids of
+      ``chars``, in the order of ``ocr_on_gt``: the CEV's text route takes
+      ``list(gt_text.values())``.
+    - ``ocr_on_gt``: Tesseract's OCR of each ground-truth SSU (cropped from
+      the full-resolution scan, block by block), keyed by the SSU ids of
+      ``chars``: the OCR with perfect layout, for :func:`~mote_error.cev`'s
+      ``ocr_on_gt``. Pair it with Tesseract's output (``"tesseract"`` or
+      ``synthetic_ocr``) only: ``d_ocr`` compares one OCR engine's output
+      on perfect and predicted layout, so it means nothing against Granite.
+    - ``synthetic_ocr``: Tesseract's OCR of each box of ``synthetic``, in
+      order: the same engine on a broken layout.
+
+    Args:
+        widths: How :func:`~mote_error.words_to_chars` shares a word's box
+            among its characters.
+
+    Returns:
+        A :class:`SpiritualistExample`, as above.
+
+    Example:
+        >>> from mote_error import load_spiritualist_example, mote, cpe, GroundTruthChars
+        >>> ex = load_spiritualist_example()
+        >>> gt = ex.regions.to_ground_truth()
+        >>> gt_chars = GroundTruthChars.from_char_table(ex.chars, image_size=ex.regions.image_size)
+        >>> for name, page in ex.predictions.items():
+        ...     preds = page.to_predictions()
+        ...     print(name, mote(gt, preds).mote, cpe(gt_chars, preds).page.cpe)
+    """
+    from mote_error.chars import words_to_chars
+    from mote_error.inputs import Predictions
+    from mote_error.readers import read_alto, read_doclang
+
+    pkg = files("mote_error") / "assets" / "spiritualist_p15"
+    with as_file(pkg / "spiritualist_p15.jpg") as path:
+        image = np.array(Image.open(path).convert("L"))
+    size = (image.shape[1], image.shape[0])
+    with as_file(pkg / "ground_truth.xml") as path:
+        regions = read_alto(path, image_size=size)
+        words = read_alto(path, level="word", image_size=size)
+    with as_file(pkg / "tesseract.xml") as path:
+        tesseract = read_alto(path, image_size=size)
+    with as_file(pkg / "granite_docling.dclg") as path:
+        granite = read_doclang(path, image_size=size)
+    with as_file(pkg / "synthetic_boxes.csv") as path:
+        boxes = pd.read_csv(path)[["x0", "y0", "x1", "y1"]].to_numpy(dtype=float)
+    synthetic = Predictions.from_boxes(boxes * (size[0] / _SPIRITUALIST_SCAN_WIDTH), fmt="xyxy")
+    chars = words_to_chars(words, regions, widths=widths)
+    ssu_number = dict(zip(chars["ssu_label"], chars["ssu_id"]))
+    on_gt = json.loads((pkg / "tesseract_on_gt.json").read_text(encoding="utf-8"))
+    synthetic_ocr = json.loads((pkg / "tesseract_on_synthetic.json").read_text(encoding="utf-8"))
+    on_gt_by_id = {int(ssu_number[k]): v for k, v in on_gt.items()}
+    by_ssu: Dict[int, List[str]] = {}
+    for text, label in zip(regions.texts, regions.ssu_ids):
+        by_ssu.setdefault(int(ssu_number[label]), []).append(text)
+    gt_text = {k: "\n".join(by_ssu[k]) for k in sorted(by_ssu)}
+    return SpiritualistExample(
+        image=image, regions=regions, words=words,
+        chars=chars,
+        predictions={"granite_docling": granite, "tesseract": tesseract},
+        synthetic=synthetic,
+        gt_text=gt_text,
+        ocr_on_gt={k: on_gt_by_id[k] for k in gt_text},
+        synthetic_ocr=synthetic_ocr,
+    )
+
+
+def spiritualist_files() -> Dict[str, Path]:
+    """Paths to the bundled Spiritualist page's files, to try the readers on.
+
+    For copying examples that read files: swap a path for your own file's.
+    The files are described in ``assets/spiritualist_p15/README.md``.
+
+    Returns:
+        File name -> path, e.g. ``spiritualist_files()["ground_truth.xml"]``
+        (ALTO), ``"mets.xml"`` (METS/ALTO), ``"granite_docling.dclg"``
+        (DocLang), ``"tesseract.xml"`` (ALTO) and ``"spiritualist_p15.jpg"``.
+
+    Example:
+        >>> from mote_error import read_alto, spiritualist_files
+        >>> regions = read_alto(spiritualist_files()["ground_truth.xml"])
+    """
+    pkg = files("mote_error") / "assets" / "spiritualist_p15"
+    return {f.name: Path(str(f)) for f in pkg.iterdir() if f.is_file()}

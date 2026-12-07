@@ -113,6 +113,17 @@ class TextRegions:
             DocLang ``<table>``, a dataframe's ``is_table``). A table's text
             is the table as CSV, and it is always its own SSU. None when no
             region is a table.
+        region_index: At line and word level, the region holding each
+            element: its position in the same file read at
+            ``level="region"`` (with the same ``text_only``). None for an
+            element in no region, and None altogether at region level or
+            when the source does not nest. :func:`~mote_error.write_alto`
+            uses it to put words back in their blocks, and
+            :func:`~mote_error.words_to_chars` to give each word its region's
+            SSU and class.
+        line_index: At word level, the line holding each word: its position
+            in the same file read at ``level="line"``. None as for
+            ``region_index``.
     """
 
     polygons: List[Polygon]
@@ -127,6 +138,8 @@ class TextRegions:
     is_text: Optional[List[bool]] = None
     ssu_ids: Optional[List[Optional[Hashable]]] = None
     is_table: Optional[List[bool]] = None
+    region_index: Optional[List[Optional[int]]] = None
+    line_index: Optional[List[Optional[int]]] = None
 
     def __len__(self) -> int:
         return len(self.texts)
@@ -261,10 +274,14 @@ class TextRegions:
         ``confidence``                       a prediction score
         ``is_table``                         True for tables, whose text is
                                              the table as CSV
+        ``region_index``, ``line_index``     for words or lines: the position of
+                                             the region (and line) holding each,
+                                             see :attr:`region_index`
         ===================================  =========================================
 
         Rows are taken in reading order. :meth:`to_dataframe` writes the same
-        columns, so the two round-trip.
+        columns, so the two round-trip. A frame with ``region_index`` holds
+        words (with ``line_index`` too) or lines, and :attr:`level` says so.
 
         Args:
             df: The DataFrame.
@@ -287,10 +304,11 @@ class TextRegions:
                 "use TextRegions.pages_from_dataframe() to read one TextRegions per page")
         size = image_size
         if size is None and col["image_width"] is not None and col["image_height"] is not None and len(df):
-            sizes = df[[col["image_width"], col["image_height"]]].drop_duplicates()
+            sizes = df[[col["image_width"], col["image_height"]]].dropna().drop_duplicates()
             if len(sizes) > 1:
                 raise ValueError("the rows disagree on the image size; pass image_size=(width, height)")
-            size = (int(sizes.iloc[0, 0]), int(sizes.iloc[0, 1]))
+            if len(sizes):  # an empty column (a frame from regions without a size) gives none
+                size = (int(sizes.iloc[0, 0]), int(sizes.iloc[0, 1]))
         if size is not None:
             size = _check_image_size(size)
 
@@ -325,13 +343,17 @@ class TextRegions:
         else:
             is_text = [l not in non_text for l in (labels or [None] * len(df))]
         attrs = [{} if c is None else {"confidence": str(c)} for c in column("confidence")]
+        parent = {k: [None if v is None else int(v) for v in column(k)] for k in ("region_index", "line_index")}
+        parent = {k: (v if any(x is not None for x in v) else None) for k, v in parent.items()}
         return cls(
             polygons=polys, texts=texts, image_size=size,
             ids=[None if v is None else str(_tidy_id(v)) for v in column("id")],
-            labels=labels, attributes=attrs, level="region", reading_order=None,
+            labels=labels, attributes=attrs, reading_order=None,
+            level="region" if parent["region_index"] is None else ("word" if parent["line_index"] is not None else "line"),
             source_format="dataframe", is_text=is_text,
             ssu_ids=ssu if any(v is not None for v in ssu) else None,
             is_table=is_table if any(is_table) else None,
+            region_index=parent["region_index"], line_index=parent["line_index"],
         )
 
     @classmethod
@@ -370,7 +392,8 @@ class TextRegions:
 
         Columns are the standard ones of :meth:`from_dataframe`; ``x``,
         ``y``, ``width``, ``height`` give each region's bounding box and
-        ``polygon_points`` its exact shape. Concatenate pages with
+        ``polygon_points`` its exact shape; ``region_index`` and
+        ``line_index`` are there when the regions have them. Concatenate pages with
         ``pd.concat([page.to_dataframe(filename=name) for ...])``.
 
         Args:
@@ -399,8 +422,12 @@ class TextRegions:
                 "is_text": self.is_text[i] if self.is_text is not None else True,
                 "confidence": _to_float(self.attributes[i].get("confidence")),
                 "is_table": self.is_table[i] if self.is_table is not None else False,
+                "region_index": self.region_index[i] if self.region_index is not None else None,
+                "line_index": self.line_index[i] if self.line_index is not None else None,
             })
-        return pd.DataFrame(rows, columns=(["filename"] if filename is not None else []) + _DF_COLUMNS[1:])
+        cols = [c for c in _DF_COLUMNS[1:]
+                if c not in ("region_index", "line_index") or getattr(self, c) is not None]
+        return pd.DataFrame(rows, columns=(["filename"] if filename is not None else []) + cols)
 
 
 def _label_ids(labels: List[Optional[Hashable]], n: int) -> List[int]:
@@ -428,7 +455,8 @@ def _label_ids(labels: List[Optional[Hashable]], n: int) -> List[int]:
 
 
 _DF_COLUMNS = ["filename", "image_width", "image_height", "id", "x", "y", "width", "height",
-               "polygon_points", "text", "class", "ssu_id", "is_text", "is_table", "confidence"]
+               "polygon_points", "text", "class", "ssu_id", "is_text", "is_table", "confidence",
+               "region_index", "line_index"]
 
 
 def _df_columns(df: Any, columns: Optional[Dict[str, str]]) -> Dict[str, Optional[str]]:
@@ -758,29 +786,14 @@ def read_page_xml(
         file_size = (int(float(page.get("imageWidth"))), int(float(page.get("imageHeight"))))
 
     is_region = level == "region"
-    names = {_PAGE_ELEMENT[level]}
-    if is_region:  # tables even when text_only: a table of text is text
-        names |= set(_PAGE_NON_TEXT) if not text_only else {"TableRegion"}
-    elements = [e for e in page.iter() if _local(e.tag) in names]
-    if is_region:
-        # A table is one region, its contents its cells; other nested regions would count
-        # their area twice, so the innermost is kept
-        inside = {id(d) for e in elements if _local(e.tag) == "TableRegion" for d in e.iter() if d is not e}
-        elements = [e for e in elements if id(e) not in inside and (
-            _local(e.tag) == "TableRegion" or not any(_local(d.tag) in names for d in e.iter() if d is not e))]
-
     polys, texts, ids, labels, attrs, is_text, ssu, tables = [], [], [], [], [], [], [], []
     skipped: Dict[str, int] = {}
-    for el in elements:
+    kept = _page_elements(page, level, reading, text_only, skipped)
+    for el in kept:
         name = _local(el.tag)
         text = _page_table(el, reading) if name == "TableRegion" else None
         text_el = name not in _PAGE_NON_TEXT or bool(text)
-        if text_only and not text_el:
-            continue
         poly = _page_points(el)
-        if poly is None:
-            skipped[name] = skipped.get(name, 0) + 1
-            continue
         polys.append(poly)
         tables.append(name == "TableRegion")
         if text is None:
@@ -800,6 +813,12 @@ def read_page_xml(
         counts = ", ".join(f"{n} {name}" for name, n in skipped.items())
         warnings.warn(f"{counts} elements have no coordinates and were skipped", UserWarning, stacklevel=2)
 
+    region_index = line_index = None
+    if not is_region:
+        region_index = _parent_index(_page_elements(page, "region", reading, text_only), kept)
+        if level == "word":
+            line_index = _parent_index(_page_elements(page, "line", reading, text_only), kept)
+
     size = file_size
     if image_size is not None:
         image_size = _check_image_size(image_size)
@@ -814,7 +833,41 @@ def read_page_xml(
         source_format="page", is_text=is_text,
         ssu_ids=ssu if any(v is not None for v in ssu) else None,
         is_table=tables if any(tables) else None,
+        region_index=region_index, line_index=line_index,
     )
+
+
+def _page_elements(
+    page: ET.Element,
+    level: str,
+    reading: Union[str, int],
+    text_only: bool,
+    skipped: Optional[Dict[str, int]] = None,
+) -> List[ET.Element]:
+    """The elements :func:`read_page_xml` reads at ``level``, in document order;
+    ``skipped`` counts, by element name, those left out for having no coordinates."""
+    is_region = level == "region"
+    names = {_PAGE_ELEMENT[level]}
+    if is_region:  # tables even when text_only: a table of text is text
+        names |= set(_PAGE_NON_TEXT) if not text_only else {"TableRegion"}
+    elements = [e for e in page.iter() if _local(e.tag) in names]
+    if is_region:
+        # A table is one region, its contents its cells; other nested regions would count
+        # their area twice, so the innermost is kept
+        inside = {id(d) for e in elements if _local(e.tag) == "TableRegion" for d in e.iter() if d is not e}
+        elements = [e for e in elements if id(e) not in inside and (
+            _local(e.tag) == "TableRegion" or not any(_local(d.tag) in names for d in e.iter() if d is not e))]
+    out = []
+    for el in elements:
+        name = _local(el.tag)
+        if text_only and name in _PAGE_NON_TEXT and not (name == "TableRegion" and _page_table(el, reading)):
+            continue
+        if _page_points(el) is None:
+            if skipped is not None:
+                skipped[name] = skipped.get(name, 0) + 1
+            continue
+        out.append(el)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -903,6 +956,21 @@ def _alto_root(source: Union[str, Path]) -> Tuple[ET.Element, str, List[ET.Eleme
     return root, unit, pages
 
 
+def _alto_positioned(page: ET.Element, names: set) -> List[ET.Element]:
+    """The elements of ``page`` named in ``names`` that have a position, in document order."""
+    return [e for e in page.iter() if _local(e.tag) in names
+            and (_alto_shape(e) is not None or _alto_box(e) is not None)]
+
+
+def _parent_index(containers: List[ET.Element], elements: List[ET.Element]) -> List[Optional[int]]:
+    """For each of ``elements``, the position in ``containers`` of the one holding it, or None."""
+    owner: Dict[int, int] = {}
+    for k, c in enumerate(containers):
+        for d in c.iter():
+            owner.setdefault(id(d), k)
+    return [owner.get(id(e)) for e in elements]
+
+
 def _read_alto_page(
     page: ET.Element,
     unit: str,
@@ -913,8 +981,10 @@ def _read_alto_page(
     text_only: bool = False,
     elements: Optional[List[ET.Element]] = None,
     ssu_tags: Optional[Dict[str, str]] = None,
+    parents: bool = True,
 ) -> TextRegions:
-    """One ALTO page; ``elements``, if given, collects each region's element."""
+    """One ALTO page; ``elements``, if given, collects each region's element.
+    ``parents`` fills ``region_index`` and ``line_index`` at line and word level."""
     page_dims = None
     if page.get("WIDTH") and page.get("HEIGHT"):
         page_dims = (float(page.get("WIDTH")), float(page.get("HEIGHT")))
@@ -958,6 +1028,7 @@ def _read_alto_page(
     if level == "region" and not text_only:
         names |= set(_ALTO_NON_TEXT)
     polys, texts, ids, labels, attrs, is_text, ssu = [], [], [], [], [], [], []
+    kept: List[ET.Element] = []
     skipped = 0
     for el in (e for e in page.iter() if _local(e.tag) in names):
         poly = _alto_shape(el)
@@ -969,6 +1040,7 @@ def _read_alto_page(
             x, y, w, h = box
             poly = np.array([[x, y], [x + w, y], [x + w, y + h], [x, y + h]], dtype=np.float64)
         polys.append(poly * np.array([sx, sy]))
+        kept.append(el)
         if elements is not None:
             elements.append(el)
         name = _local(el.tag)
@@ -982,11 +1054,18 @@ def _read_alto_page(
     if skipped:
         warnings.warn(f"{skipped} {' / '.join(sorted(names))} elements have no position and were skipped",
                       UserWarning, stacklevel=3)
+    region_index = line_index = None
+    if parents and level != "region":
+        blocks = {"TextBlock"} | (set() if text_only else set(_ALTO_NON_TEXT))
+        region_index = _parent_index(_alto_positioned(page, blocks), kept)
+        if level == "word":
+            line_index = _parent_index(_alto_positioned(page, {"TextLine"}), kept)
     return TextRegions(
         polygons=polys, texts=texts, image_size=size, ids=ids,
         labels=labels if any(l is not None for l in labels) else None,
         attributes=attrs, level=level, reading_order=None, source_format="alto", is_text=is_text,
         ssu_ids=ssu if any(v is not None for v in ssu) else None,
+        region_index=region_index, line_index=line_index,
     )
 
 
@@ -1021,7 +1100,7 @@ def read_alto(
 
     At ``level="region"``, ``Illustration`` blocks are read too, with empty
     text. Their class is their ``TAGREFS`` label, else ``"illustration"``.
-    ``GraphicalElement``\ s are not read: ALTO defines them as separators
+    ``GraphicalElement``\\ s are not read: ALTO defines them as separators
     (Tesseract writes its column and section rules as them).
 
     Args:

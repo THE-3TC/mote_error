@@ -146,20 +146,6 @@ class TestAlto:
         assert read_alto(xml, level="line").attribute("SSU") == [None, "a", "a"]
 
 
-HNLA = Path(__file__).resolve().parent.parent / "data" / "HNLA2013_gt"
-
-
-@pytest.mark.skipif(not HNLA.exists(), reason="HNLA2013 data not present")
-def test_hnla_ssus_are_single_class():
-    for f in sorted(HNLA.glob("*.xml"))[:10]:
-        page = read_page_xml(f)
-        ssu = tag_ssus(page)
-        classes = {}
-        for s, lab in zip(ssu, page.labels):
-            classes.setdefault(s, set()).add(lab)
-        assert all(len(c) == 1 for c in classes.values())
-
-
 BERLIN = Path(__file__).parent / "data" / "europeana" / "pc-00675690.xml"  # CC0
 
 

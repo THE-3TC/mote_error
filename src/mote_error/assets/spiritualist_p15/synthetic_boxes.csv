@@ -1,0 +1,21 @@
+x0,y0,x1,y1,flaw
+972,164,1498,221,good: the title
+219,258,676,297,good
+184,298,703,653,good
+184,658,695,716,good
+161,714,703,2205,"overlap: column 1, first box"
+161,1700,703,2500,"overlap: column 1, second box over the first"
+161,2950,686,3386,missing: column 1 skips the paragraphs above this box
+707,241,1229,1328,good
+707,1332,1748,2212,"trespass: one box across columns 2 and 3, joining two stories"
+690,2216,1215,3396,good
+1233,241,1748,784,good
+1243,785,1686,898,good
+1233,899,1748,1024,good
+1349,1027,1625,1058,good
+1233,1059,1748,1328,good
+1233,2216,1748,3393,good
+1833,251,2202,282,good
+1752,283,2400,2930,excess: runs into the right margin
+200,3420,2260,3480,excess: a box on the blank strip below the text
+1400,2450,1950,2800,"overlap and trespass: a box across columns 3 and 4, both already covered"

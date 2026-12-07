@@ -223,3 +223,33 @@ def test_nls_issue():
         page = read_mets(NLS / "135908743-mets.xml", page=0, level="line")
     assert page.texts == read_alto(alto, level="line").texts   # the local ALTO, not the remote XML
     assert len(page) == 237 and page.image_size == (2789, 4333)
+
+
+SPIRITUALIST = Path(__file__).parents[1] / "src/mote_error/assets/spiritualist_p15"
+
+
+def _partition(ids):
+    seen = {}
+    return [seen.setdefault(i, len(seen)) for i in ids]
+
+
+def test_spiritualist_mets_is_valid():
+    from lxml import etree
+    xsd = etree.XMLSchema(etree.parse(str(Path(__file__).parent / "schemas" / "mets-1.12.1.xsd")))
+    doc = etree.parse(str(SPIRITUALIST / "mets.xml"))
+    assert xsd.validate(doc), "\n".join(str(e) for e in xsd.error_log)
+
+
+def test_spiritualist_mets_stories():
+    """Hand-grouped stories: one feature in five sections, the running head in none.
+    tag_ssus splits at every column anyway, so the SSUs are the ALTO's."""
+    alto = read_alto(SPIRITUALIST / "ground_truth.xml")
+    feature = read_mets(SPIRITUALIST / "mets.xml")
+    sections = read_mets(SPIRITUALIST / "mets.xml", article_types="SECTION")
+    for page in (feature, sections):
+        assert page.texts == alto.texts and page.labels == alto.labels
+        assert _partition(tag_ssus(page)) == _partition(alto.ssu_ids)
+    assert [len(g) for g in feature.reading_order] == [58]
+    assert [len(g) for g in sections.reading_order] == [2, 39, 8, 6, 3]
+    in_a_story = {r for g in feature.reading_order for r in g}
+    assert not {0, 1, 2} & in_a_story   # the running head

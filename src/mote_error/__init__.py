@@ -31,8 +31,9 @@ from .readers import (
 )
 from .tagging import tag_ssus
 from .writers import write_alto, write_doclang, write_page_xml
+from .chars import words_to_chars
 from .types import CPEResult, MaskInstance
-from .dataset import load_limerick_example, reconstruct_text
+from .dataset import load_limerick_example, load_spiritualist_example, reconstruct_text, spiritualist_files
 
 __all__ = [
     "mote",
@@ -51,6 +52,7 @@ __all__ = [
     "tag_ssus",
     "write_page_xml",
     "write_alto",
+    "words_to_chars",
     "write_doclang",
     "TextRegions",
     "MOTeResult",
@@ -58,5 +60,7 @@ __all__ = [
     "CEVResult",
     "MaskInstance",
     "load_limerick_example",
+    "load_spiritualist_example",
+    "spiritualist_files",
     "reconstruct_text",
 ]

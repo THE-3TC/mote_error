@@ -283,7 +283,7 @@ class MOTeResult:
             self._rasters = (_gt_map(gt, canvas), _pred_masks(self._preds, gt.image_size, canvas))
         return self._rasters
 
-    def plot(self, image: Optional[np.ndarray] = None, ax: Any = None, show_missing: bool = True):
+    def plot(self, image: Optional[np.ndarray] = None, ax: Any = None, show_missing: bool = True) -> Any:
         """Draw the MOTe pixel states (Covered, Missing, Overlap, Trespass, Excess).
 
         Args:

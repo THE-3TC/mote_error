@@ -126,6 +126,13 @@ def _page_points(poly: np.ndarray, size) -> str:
     return " ".join(f"{x},{y}" for x, y in pts)
 
 
+def _page_box(polys: List[np.ndarray], size) -> str:
+    """PAGE points of the bounding box of ``polys``, outward to whole pixels."""
+    pts = np.vstack(polys)
+    (x0, y0), (x1, y1) = np.floor(pts.min(axis=0)), np.ceil(pts.max(axis=0))
+    return _page_points(np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]), size)
+
+
 def write_page_xml(
     regions: TextRegions,
     path: Union[str, Path, None] = None,
@@ -133,8 +140,13 @@ def write_page_xml(
     ssu_ids: Optional[Sequence[Optional[Hashable]]] = None,
     image_filename: Optional[str] = None,
     creator: str = "mote_error",
+    words: Optional[TextRegions] = None,
 ) -> str:
     """Write regions as a PAGE XML file (schema 2019-07-15).
+
+    With ``words``, the text regions they belong to are written from them
+    instead of from their text, so the file holds positioned lines and words:
+    keep word-level ground truth this way. See ``words`` below.
 
     - Text regions become ``TextRegion``\\ s, with their text as a
       ``TextEquiv``. A class the schema allows (``paragraph``,
@@ -152,6 +164,8 @@ def write_page_xml(
       one for all regions in their order.
     - A ``confidence`` (from :meth:`TextRegions.from_dataframe`) between 0
       and 1 becomes the ``Coords`` ``conf``.
+    - Without ``words``, a region holds no ``TextLine``\\ s: its text is
+      only the region's ``TextEquiv``, since lines are not made up.
 
     Coordinates are rounded to whole pixels, as PAGE requires.
 
@@ -162,6 +176,16 @@ def write_page_xml(
         image_filename: The page image's file name, recorded in the file;
             defaults to ``path``'s name with ``.png``.
         creator: Recorded as the file's ``Creator``.
+        words: Positioned words, each knowing its region and line, as for
+            :func:`write_alto` (``read_page_xml(..., level="word")`` or
+            ``read_alto(..., level="word")`` give them). A region given
+            words is written from them, in their order: one ``TextLine`` per
+            line, its ``Coords`` the box around its words, holding one
+            ``Word`` per word with its own ``Coords``; each level has its
+            ``TextEquiv`` (a line's words joined by spaces, a region's lines
+            by newlines). The region's own text is not used (a warning says
+            if it differs from the words). Other regions are written as
+            without ``words``.
 
     Returns:
         The XML as a string.
@@ -174,6 +198,7 @@ def write_page_xml(
     tables = regions.is_table or [False] * len(regions)
     if image_filename is None:
         image_filename = Path(path).with_suffix(".png").name if path is not None else "page.png"
+    lines_of = _words_by_line(regions, words, is_text, tables) if words is not None else {}
 
     ET.register_namespace("", PAGE_NS)
     q = lambda tag: f"{{{PAGE_NS}}}{tag}"  # noqa: E731
@@ -240,6 +265,19 @@ def write_page_xml(
             inner = ET.SubElement(el, q("TextRegion"), id=f"{ids[i]}_text")
             ET.SubElement(inner, q("Coords"), points=_page_points(regions.polygons[i], size))
             ET.SubElement(ET.SubElement(inner, q("TextEquiv")), q("Unicode")).text = regions.texts[i]
+        elif i in lines_of:
+            line_texts = []
+            for k, members in enumerate(lines_of[i], start=1):
+                lid = f"{ids[i]}_l{k}"
+                line = ET.SubElement(el, q("TextLine"), id=lid)
+                ET.SubElement(line, q("Coords"), points=_page_box([words.polygons[j] for j in members], size))
+                for n, j in enumerate(members, start=1):
+                    word = ET.SubElement(line, q("Word"), id=f"{lid}_w{n}")
+                    ET.SubElement(word, q("Coords"), points=_page_box([words.polygons[j]], size))
+                    ET.SubElement(ET.SubElement(word, q("TextEquiv")), q("Unicode")).text = words.texts[j]
+                line_texts.append(" ".join(words.texts[j] for j in members))
+                ET.SubElement(ET.SubElement(line, q("TextEquiv")), q("Unicode")).text = line_texts[-1]
+            ET.SubElement(ET.SubElement(el, q("TextEquiv")), q("Unicode")).text = "\n".join(line_texts)
         elif is_text[i] and regions.texts[i]:
             ET.SubElement(ET.SubElement(el, q("TextEquiv")), q("Unicode")).text = regions.texts[i]
     return _finish(root, path)
@@ -254,6 +292,43 @@ def _num(v: float) -> str:
     return f"{round(float(v), 2):g}"
 
 
+def _alto_box(polys: List[np.ndarray]) -> Dict[str, str]:
+    """HPOS, VPOS, WIDTH and HEIGHT of the bounding box of ``polys``."""
+    pts = np.vstack(polys)
+    (x0, y0), (x1, y1) = pts.min(axis=0), pts.max(axis=0)
+    return {"HPOS": _num(x0), "VPOS": _num(y0), "WIDTH": _num(x1 - x0), "HEIGHT": _num(y1 - y0)}
+
+
+def _words_by_line(
+    regions: TextRegions, words: TextRegions, is_text: List[bool], tables: List[bool],
+) -> Dict[int, List[List[int]]]:
+    """Region index -> its words' indices, one list per line, in the words' order."""
+    if words.region_index is None or words.line_index is None:
+        raise ValueError("words need region_index and line_index: read them with "
+                         "read_alto(..., level='word') or read_page_xml(..., level='word'), or build them "
+                         "with TextRegions.from_dataframe() from region_index and line_index columns")
+    out: Dict[int, Dict[Hashable, List[int]]] = {}
+    line_region: Dict[Hashable, int] = {}
+    for j, (r, l) in enumerate(zip(words.region_index, words.line_index)):
+        if r is None or l is None:
+            raise ValueError(f"word {j} ({words.texts[j]!r}) has no region or no line")
+        if not 0 <= r < len(regions):
+            raise ValueError(f"word {j} ({words.texts[j]!r}): region_index {r} is out of range "
+                             f"for {len(regions)} regions")
+        if not is_text[r] or tables[r]:
+            raise ValueError(f"word {j} ({words.texts[j]!r}) is in region {r}, which is not a "
+                             "text region (a non-text region or a table)")
+        if line_region.setdefault(l, r) != r:
+            raise ValueError(f"line {l!r} has words in regions {line_region[l]} and {r}")
+        out.setdefault(r, {}).setdefault(l, []).append(j)
+    differ = [r for r, ls in out.items() if regions.texts[r].strip() and
+              " ".join(regions.texts[r].split()) != " ".join(words.texts[j] for l in ls.values() for j in l)]
+    if differ:
+        warnings.warn(f"{_n(len(differ), 'region')}' text differs from their words; the words are written",
+                      UserWarning, stacklevel=3)
+    return {r: list(ls.values()) for r, ls in out.items()}
+
+
 def write_alto(
     regions: TextRegions,
     path: Union[str, Path, None] = None,
@@ -261,8 +336,13 @@ def write_alto(
     ssu_ids: Optional[Sequence[Optional[Hashable]]] = None,
     image_filename: Optional[str] = None,
     diplomatic_lines: bool = False,
+    words: Optional[TextRegions] = None,
 ) -> str:
     """Write regions as an ALTO XML file (version 4.4, in pixels).
+
+    With ``words``, the text regions they belong to are written from them
+    instead of from their text, so the file holds positioned lines and words:
+    keep word-level ground truth this way. See ``words`` below.
 
     - Text regions become ``TextBlock``\\ s, their text ``String``\\ s, one
       per word, inside ``TextLine``\\ s. A region holds no line positions,
@@ -295,6 +375,18 @@ def write_alto(
             lines. Reading the file back, each block's text then keeps its
             newlines; otherwise they read as spaces. Either way
             ``read_alto(..., level="line")`` finds no positioned lines.
+            Regions written from ``words`` have their own lines.
+        words: Positioned words, each knowing its region and line through
+            :attr:`TextRegions.region_index` (a position in ``regions``) and
+            :attr:`TextRegions.line_index` (any value shared by the words of
+            one line), as ``read_alto(..., level="word")`` gives them, or
+            :meth:`TextRegions.from_dataframe` from ``region_index`` and
+            ``line_index`` columns. A region given words is written from
+            them, in their order: one ``TextLine`` per line, its box the
+            union of its words' boxes, one ``String`` per word with its box.
+            The region keeps its own box, class and SSU; its ``texts`` entry
+            is not used (a warning says if it differs from the words). Other
+            regions are written as without ``words``.
 
     Returns:
         The XML as a string.
@@ -307,6 +399,7 @@ def write_alto(
     tables = regions.is_table or [False] * len(regions)
     if image_filename is None:
         image_filename = Path(path).with_suffix(".png").name if path is not None else "page.png"
+    lines_of = _words_by_line(regions, words, is_text, tables) if words is not None else {}
 
     ET.register_namespace("", ALTO_NS)
     ET.register_namespace("xsi", _XSI)
@@ -354,6 +447,16 @@ def write_alto(
             shape = ET.SubElement(el, q("Shape"))
             ET.SubElement(shape, q("Polygon"), POINTS=" ".join(f"{_num(x)},{_num(y)}" for x, y in poly))
         if not is_text[i]:
+            continue
+        if i in lines_of:
+            for k, members in enumerate(lines_of[i], start=1):
+                lid = f"{ids[i]}_line_{k}"
+                line = ET.SubElement(el, q("TextLine"), {"ID": lid, **_alto_box([words.polygons[j] for j in members])})
+                for n, j in enumerate(members):
+                    if n:
+                        ET.SubElement(line, q("SP"))
+                    ET.SubElement(line, q("String"), {"ID": f"{lid}_w{n + 1}", **_alto_box([words.polygons[j]]),
+                                                      "CONTENT": words.texts[j]})
             continue
         text = regions.texts[i]
         # A table's rows are its lines

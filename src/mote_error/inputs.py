@@ -1013,7 +1013,8 @@ class GroundTruthChars:
         Args:
             chars: One character per entry. Whole words also work, for
                 word-level scores (``mode="word"``).
-            xs, ys: Each character's centre, in pixels.
+            xs: Each character's centre x, in pixels.
+            ys: Each character's centre y, in pixels.
             ssu_ids: The SSU each character belongs to (positive ints).
             image_size: ``(width, height)`` of the page.
         """

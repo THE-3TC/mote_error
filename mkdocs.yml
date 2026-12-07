@@ -1,0 +1,74 @@
+site_name: mote_error
+site_description: Decomposable evaluation metrics for document understanding pipelines
+site_url: https://mote.the3tc.ai/
+repo_url: https://github.com/THE-3TC/mote_error
+repo_name: THE-3TC/mote_error
+edit_uri: edit/main/docs/
+copyright: The 3TC
+exclude_docs: |
+  scripts/
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - search.suggest
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle: {icon: material/weather-night, name: Dark mode}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle: {icon: material/weather-sunny, name: Light mode}
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+          options:
+            extensions:
+              - docs/scripts/sphinx_roles.py:SphinxRoles
+            docstring_style: google
+            show_source: false
+            show_root_heading: true
+            show_root_full_path: false
+            heading_level: 2
+            members_order: source
+            show_signature_annotations: true
+            separate_signature: true
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc: {permalink: true}
+  - pymdownx.highlight
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.arithmatex: {generic: true}
+
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js
+
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - Concepts: concepts.md
+  - Which metric?: which-metric.md
+  - Examples:
+      - One page, three parses: examples/one-page-three-parses.md
+      - Recipes: examples/recipes.md
+  - API reference:
+      - Metrics: reference/metrics.md
+      - Inputs: reference/inputs.md
+      - Reading files: reference/readers.md
+      - Writing files: reference/writers.md
+      - Example data and helpers: reference/data.md
+  - Citation: citation.md
