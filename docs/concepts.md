@@ -9,7 +9,7 @@ different part of that pipeline.
 | Measure | What it isolates | What you need |
 |---|---|---|
 | **MOTe** | Layout, by area: Missing, Overlap, Trespass (and Excess) | Ground-truth regions grouped into SSUs; predicted regions |
-| **CPE** | The characters the layout puts at risk, assuming perfect OCR | Each ground-truth character's position; predicted regions |
+| **CPE** | Layout error counted in characters: each ground-truth character missed, read twice, or put in the wrong SSU (OCR error is not measured) | Each ground-truth character's position; predicted regions |
 | **CEV** | The page's character error, split between parsing and OCR | Ground-truth text; OCR of the predicted regions (and of the ground-truth regions, to split it) |
 
 MOTe and CPE measure the layout alone: they need no OCR. The CEV measures
@@ -69,6 +69,25 @@ The CEV comes in two forms, computed together:
 A **structural semantic unit** (SSU) is a stretch of the page that belongs
 together and should be read as one: a paragraph, a heading, a column of an
 article. MOTe's Trespass is a region crossing from one SSU into another,
-and the CEV's micro score is computed per SSU. Files record SSUs in
-different ways (PAGE reading order, METS articles, DocLang groups); where
-they record none, `tag_ssus` infers them from classes and layout.
+and the CEV's micro score is computed per SSU.
+
+## Where SSUs come from
+
+Few files record SSUs, but you rarely need to make them by hand:
+
+| Route | When | How |
+|---|---|---|
+| **From the file** | Files written by mote_error's writers, which store each region's SSU | `regions.to_ground_truth()` |
+| **Inferred** | PAGE, ALTO and DocLang files that record each region's class (heading, paragraph, ...): most do | `regions.to_ground_truth(tag_ssus(regions))` |
+| **One per region** | No classes, or you want no grouping | `regions.to_ground_truth("per_region")` |
+
+`tag_ssus` joins a region to the one before it in reading order when both
+have the same class and it sits directly below. It never joins across the
+groups a file records: PAGE reading-order groups, METS articles, DocLang
+groups. It never guesses a class: a file with none gets an error, not a
+guess.
+
+The choice matters. With one SSU per region, a box that covers two
+paragraphs of the same article counts as Trespass, which is rarely what
+you want. See [Recipes](examples/recipes.md#where-the-ssus-come-from) for
+the same page scored all three ways.

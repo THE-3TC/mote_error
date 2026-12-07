@@ -98,3 +98,12 @@ def test_spiritualist_files():
     assert {"ground_truth.xml", "mets.xml", "granite_docling.dclg", "spiritualist_p15.jpg"} <= set(paths)
     assert all(p.exists() for p in paths.values())
     assert len(read_alto(paths["ground_truth.xml"])) == 61
+
+
+def test_cpe_result_prints_rates_and_keeps_counts(example):
+    gt_chars = GroundTruthChars.from_char_table(example.chars, image_size=example.regions.image_size)
+    result = cpe(gt_chars, example.synthetic)
+    assert str(result).startswith(f"CPE={result.cpe:.3f}  (Missing=")
+    d = result.as_dict()
+    assert d["cpe"] == result.page.cpe and d["n_missing"] == result.page.missing
+    assert d["missing"] == result.page.missing / result.page.n_chars

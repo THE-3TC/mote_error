@@ -64,8 +64,8 @@ def _(mo):
     truth has the text of each region but **no character-level positions**, so $R$ cannot be
     built.
 
-    That rules out $d_{pars}$ and $d_{int}$. `spacer_decomp` and `cdd_decomp` return `None` for
-    any component whose inputs are absent, so this is visible rather than silent. We are left
+    That rules out $d_{pars}$ and $d_{int}$. `cev` returns `None` for any component whose
+    inputs are absent, so this is visible rather than silent. We are left
     with:
 
     $$d_{ocr} \quad \text{and} \quad d_{total}$$
@@ -73,8 +73,9 @@ def _(mo):
     This is less of a loss than it sounds, and it is the point of this notebook. Those two terms
     are exactly what the triage rule needs, and both are cheap — no character positions, just
     page text plus two OCR runs. **If you had character boxes** (as the Spiritualist, HierText and
-    DocBank experiments do) you would call `spacer_decomp_spatial` / `cdd_decomp_spatial` instead
-    and get the full four-component vector.
+    DocBank experiments do) you would pass them to `cev` as a `GroundTruthChars`, with the
+    predicted regions, and get the full four-component vector (see the
+    [recipes](https://mote.the3tc.ai/examples/recipes/)).
     """
     )
     return
@@ -143,18 +144,17 @@ def _():
     import pandas as pd
     from PIL import Image
 
-    from mote_error.ocr import cdd_decomp, spacer_decomp
+    from mote_error import cev
 
     return (
         Image,
         Path,
         ThreadPoolExecutor,
-        cdd_decomp,
+        cev,
         np,
         os,
         pd,
         plt,
-        spacer_decomp,
         time,
     )
 
@@ -516,20 +516,20 @@ def _(mo):
         r"""
     ## 4. Score
 
-    For each page we build three character bags and hand the same dict to both metrics:
+    For each page we take three texts and score them with `cev`, which gives both SpACER and
+    CDD:
 
     ```python
-    bags = {"gt": gt_text, "ocr": ocr_of_gt_regions, "total": ocr_of_predicted_regions}
-    spacer_decomp(bags)   # -> d_ocr_macro, d_total_macro   (d_pars, d_int are None)
-    cdd_decomp(bags)      # -> d_ocr, d_total               (d_pars, d_int are None)
+    result = cev(gt_text, ocr_of_predicted_regions, ocr_on_gt=ocr_of_gt_regions)
+    result.as_dict()   # spacer_d_ocr, spacer_d_total, cdd_d_ocr, cdd_d_total, ...
+                       # (d_pars and d_int are None without character positions)
     ```
 
-    **Pass page-level strings, not per-box lists.** `spacer_decomp` compares the reference and
-    prediction box lists pairwise with `zip`, so a 12-box ground truth scored against a 40-box
-    prediction would be silently truncated to the first 12. There is no meaningful pairing
-    between ground-truth and predicted regions anyway — that is exactly what is unknown without
-    character positions — so the page is the right unit. With single strings the macro and micro
-    variants coincide, and we report the macro values.
+    **We pass page-level strings.** There is no meaningful pairing between ground-truth and
+    predicted regions: that is exactly what is unknown without character positions, so the page
+    is the right unit. (`gt` and `ocr_on_gt` could also be per-region lists, which adds a micro
+    `d_ocr`.) Spaces and line breaks are ignored by default (`ignore_whitespace=True`), as the
+    regions were joined with spaces that no OCR engine produced.
     """
     )
     return
@@ -539,13 +539,12 @@ def _(mo):
 def _(
     LAYOUT_MODELS,
     OCR_MODELS,
-    cdd_decomp,
+    cev,
     gt_df,
     ocr_gt,
     ocr_pred,
     pages,
     pd,
-    spacer_decomp,
 ):
     def join_text(df, page, col="ocr_text"):
         if col not in df.columns or "filename" not in df.columns:
@@ -561,23 +560,14 @@ def _(
             _s_star = join_text(ocr_gt[_ocr_name], _page)  # S*
             for _lm in LAYOUT_MODELS:
                 _s = join_text(ocr_pred[(_lm, _ocr_name)], _page)  # S
-                _bags = {"gt": _q, "ocr": _s_star, "total": _s}
-                _sp = spacer_decomp(_bags)
-                _cd = cdd_decomp(_bags)
+                _scores = cev(_q, _s, ocr_on_gt=_s_star).as_dict()
                 _rows.append(
                     {
                         "filename": _page,
                         "layout_model": _lm,
                         "ocr_model": _ocr_name,
                         "n_gt_chars": len(_q),
-                        "spacer_d_ocr": _sp.d_ocr_macro,
-                        "spacer_d_total": _sp.d_total_macro,
-                        "spacer_d_pars": _sp.d_pars_macro,
-                        "spacer_d_int": _sp.d_int_macro,
-                        "cdd_d_ocr": _cd.d_ocr,
-                        "cdd_d_total": _cd.d_total,
-                        "cdd_d_pars": _cd.d_pars,
-                        "cdd_d_int": _cd.d_int,
+                        **{k: v for k, v in _scores.items() if not k.endswith("_micro")},
                     }
                 )
 
@@ -787,8 +777,8 @@ def _(mo):
     - Combining $MOTe$ with $d_{ocr}/d_{total}$ attributed each page's error to a stage — using
       only quantities that a dataset without character positions can supply.
 
-    **To go further.** If your ground truth includes character boxes, use `spacer_decomp_spatial`
-    and `cdd_decomp_spatial` instead of the dict interface. They build $R$ by joining character
+    **To go further.** If your ground truth includes character boxes, pass them to `cev` as a
+    `GroundTruthChars`, with the predicted regions (`preds=`). It builds $R$ by joining character
     midpoints against predicted regions, which recovers $d_{pars}$ and $d_{int}$ — the full
     four-component vector, and the ground-truth label needed to validate a triage rule rather
     than merely apply one.

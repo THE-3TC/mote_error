@@ -15,10 +15,10 @@ and DocLang files with :func:`read_page_xml`, :func:`read_alto`,
 :mod:`mote_error.core`.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 from .inputs import GroundTruth, GroundTruthChars, Predictions
-from .evaluation import mote, cpe, cev, MOTeResult, CEVResult
+from .evaluation import mote, cpe, cev, page_coverage, MOTeResult, CEVResult, PageCoverageResult
 from .readers import (
     read_alto,
     read_alto_pages,
@@ -39,6 +39,8 @@ __all__ = [
     "mote",
     "cpe",
     "cev",
+    "page_coverage",
+    "PageCoverageResult",
     "GroundTruth",
     "GroundTruthChars",
     "Predictions",

@@ -353,6 +353,36 @@ class CPEResult:
     own: np.ndarray
     foreign: np.ndarray
 
+    @property
+    def cpe(self) -> Optional[float]:
+        """The page's CPE: erroneous emissions per ground-truth character."""
+        return self.page.cpe
+
+    def __str__(self) -> str:
+        c = self.page
+        if not c.n_chars:
+            return "CPE  (no ground-truth characters)"
+        return (f"CPE={c.cpe:.3f}  (Missing={c.missing_rate:.3f}  Overlap={c.overlap_rate:.3f}  "
+                f"Trespass={c.trespass_rate:.3f}  Overlap+Trespass={c.overlap_trespass_rate:.3f})  "
+                f"of {c.n_chars} characters")
+
+    def as_dict(self) -> Dict[str, Optional[float]]:
+        """Flat page scores: the rates (per ground-truth character), then the raw counts.
+
+        Rates: ``cpe``, ``missing``, ``overlap``, ``trespass``,
+        ``overlap_trespass``. Counts: ``n_<event>`` for each event, and
+        ``n_chars``.
+        """
+        c = self.page
+        out: Dict[str, Optional[float]] = {
+            "cpe": c.cpe, "missing": c.missing_rate, "overlap": c.overlap_rate,
+            "trespass": c.trespass_rate, "overlap_trespass": c.overlap_trespass_rate,
+        }
+        for name in ("missing", "overlap", "trespass", "overlap_trespass", "correct", "received"):
+            out[f"n_{name}"] = getattr(c, name)
+        out["n_chars"] = c.n_chars
+        return out
+
     def ranked(self) -> List[Tuple[int, CPECounts]]:
         """GT regions as (id, counts), highest CPE first; regions without characters are left out."""
         scored = [(g, c) for g, c in self.units.items() if c.n_chars]

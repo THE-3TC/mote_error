@@ -104,3 +104,5 @@ The same functions take your own files: read the ground truth with
 `read_page_xml`, `read_alto`, `read_mets` or `read_doclang`, and convert
 model output with `Predictions.from_ultralytics`, `Predictions.from_coco`
 and the other converters in the [API reference](reference/inputs.md).
+To score folders of files without writing Python, use the
+[command line](command-line.md).

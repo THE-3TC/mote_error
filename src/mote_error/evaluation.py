@@ -640,4 +640,65 @@ def _cev_spatial(
     return CEVResult(spacer=spacer, cdd=_ocr.cdd_decomp(bags, mode=mode), spatial=True)
 
 
-__all__ = ["mote", "cpe", "cev", "MOTeResult", "CEVResult"]
+@dataclass(frozen=True)
+class PageCoverageResult:
+    """How much of a page a parse covers, from :func:`page_coverage`.
+
+    Attributes:
+        coverage: Share of the page inside at least one predicted region.
+        overlap: Share of the page covered by a second (or third, ...)
+            region, as MOTe counts Overlap.
+    """
+
+    coverage: float
+    overlap: float
+
+    def __str__(self) -> str:
+        return f"Coverage={self.coverage:.3f}  Overlap={self.overlap:.3f}"
+
+    def as_dict(self) -> Dict[str, float]:
+        """Flat scores, convenient for ``pd.DataFrame([r.as_dict() for r in results])``."""
+        return {"coverage": self.coverage, "overlap": self.overlap}
+
+
+def page_coverage(
+    preds: Predictions,
+    image_size: Optional[Tuple[int, int]] = None,
+    *,
+    max_canvas: int = 2000,
+) -> PageCoverageResult:
+    """How much of the page a parse covers, and how much twice: no ground truth needed.
+
+    A sanity check for large digitisation runs, where most pages have no
+    ground truth: pages whose coverage is far from the rest, or with any
+    overlap, are worth a look. The whole page is treated as one region of
+    ground truth, so:
+
+    - **Coverage** is the share of the page inside a predicted region. It
+      can never reach 1, as margins and gutters hold no text, so compare it
+      between pages of one kind rather than read it on its own.
+    - **Overlap** is the share of the page covered more than once, as in
+      MOTe. It is usually 0 for a good parse.
+
+    MOTe's Trespass and Excess need ground truth, so are not given.
+
+    Args:
+        preds: One page's predicted regions.
+        image_size: ``(width, height)`` of the page; defaults to
+            ``preds.image_size``.
+        max_canvas: As for :func:`mote`, when the regions are not boxes.
+
+    Returns:
+        A :class:`PageCoverageResult`.
+    """
+    _check_preds(preds)
+    size = image_size if image_size is not None else preds.image_size
+    if size is None:
+        raise ValueError("pass image_size=(width, height): these predictions do not record it")
+    w, h = int(size[0]), int(size[1])
+    whole_page = GroundTruth.from_boxes([[0, 0, w, h]], "xywh", image_size=(w, h), ssu_ids="per_region")
+    c = mote(whole_page, preds, max_canvas=max_canvas).components
+    return PageCoverageResult(coverage=1.0 - c.missing, overlap=c.overlap)
+
+
+__all__ = ["mote", "cpe", "cev", "page_coverage", "MOTeResult", "CEVResult", "PageCoverageResult"]

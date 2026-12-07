@@ -43,6 +43,7 @@ plugins:
 
 markdown_extensions:
   - admonition
+  - attr_list
   - tables
   - toc: {permalink: true}
   - pymdownx.highlight
@@ -62,8 +63,9 @@ nav:
   - Getting started: getting-started.md
   - Concepts: concepts.md
   - Which metric?: which-metric.md
+  - Command line: command-line.md
   - Examples:
-      - One page, three parses: examples/one-page-three-parses.md
+      - Comparing models: examples/comparing-models.md
       - Recipes: examples/recipes.md
   - API reference:
       - Metrics: reference/metrics.md
@@ -71,4 +73,6 @@ nav:
       - Reading files: reference/readers.md
       - Writing files: reference/writers.md
       - Example data and helpers: reference/data.md
+      - Low-level toolkit: reference/core.md
+  - Reproducing the papers: reproducing.md
   - Citation: citation.md

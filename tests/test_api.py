@@ -58,7 +58,7 @@ def limerick():
 
 def test_top_level_is_small():
     assert set(mote_error.__all__) == {
-        "mote", "cpe", "cev", "GroundTruth", "GroundTruthChars", "Predictions",
+        "mote", "cpe", "cev", "page_coverage", "PageCoverageResult", "GroundTruth", "GroundTruthChars", "Predictions",
         "MOTeResult", "CPEResult", "CEVResult", "MaskInstance",
         "read_alto", "words_to_chars", "read_alto_pages", "read_mets", "read_mets_pages", "read_doclang", "read_doclang_pages", "read_page_xml", "TextRegions", "tag_ssus", "write_page_xml", "write_alto", "write_doclang",
         "load_limerick_example", "load_spiritualist_example", "spiritualist_files", "reconstruct_text",
@@ -531,3 +531,31 @@ def test_polygon_fill_matches_boxes():
         _paint_box(box, np.array([x, y, w, h]), 1, 1, True)
         poly = _fill_polygon(np.array([[x, y], [x + w, y], [x + w, y + h], [x, y + h]]), (200, 100))
         assert (box == poly).all()
+
+
+# ---------------------------------------------------------------------------
+# page_coverage: no ground truth
+# ---------------------------------------------------------------------------
+
+
+class TestPageCoverage:
+    def test_shares_of_the_page(self):
+        from mote_error import page_coverage
+        # Two 40 x 50 boxes on a 100 x 100 page, sharing a 20 x 50 strip
+        preds = Predictions.from_boxes([[0, 0, 40, 50], [20, 0, 40, 50]], "xywh", image_size=(100, 100))
+        r = page_coverage(preds)
+        assert r.coverage == pytest.approx(0.30) and r.overlap == pytest.approx(0.10)
+        assert str(r) == "Coverage=0.300  Overlap=0.100"
+        assert r.as_dict() == {"coverage": r.coverage, "overlap": r.overlap}
+
+    def test_whole_page_and_empty(self):
+        from mote_error import page_coverage
+        full = page_coverage(Predictions.from_boxes([[0, 0, 100, 100]], "xywh"), image_size=(100, 100))
+        assert full.coverage == pytest.approx(1.0) and full.overlap == 0
+        none = page_coverage(Predictions.from_boxes(np.zeros((0, 4)), "xywh"), image_size=(100, 100))
+        assert none.coverage == 0 and none.overlap == 0
+
+    def test_needs_a_page_size(self):
+        from mote_error import page_coverage
+        with pytest.raises(ValueError, match="image_size"):
+            page_coverage(Predictions.from_boxes([[0, 0, 10, 10]], "xywh"))

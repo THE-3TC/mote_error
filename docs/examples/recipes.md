@@ -6,14 +6,14 @@ paths. To use your own files, change the lines marked `# ← your file`.
 
 The readers handle the common formats:
 
-| Format | Usually from | Read with |
+| Format | Example Sources | Read with |
 |---|---|---|
 | PAGE XML | Transkribus, eScriptorium, OCR-D, Larex | `read_page_xml` |
 | ALTO XML | Transkribus, eScriptorium, Tesseract, ABBYY, library digitisation | `read_alto` |
 | METS/ALTO | Library newspaper collections (with articles) | `read_mets` |
 | DocLang | Docling, Granite Docling | `read_doclang` |
 
-## Score a model's output against your ground truth
+## Using the MOTe on predictions
 
 The ground truth and the model's output can be in any of the formats
 above. Here both are ALTO: hand-corrected ground truth, and Tesseract's
@@ -34,7 +34,7 @@ MOTe=0.060  (Missing=0.051  Overlap=0.007  Trespass=0.002)  Excess=0.006
 
 For PAGE XML, use `read_page_xml` in the same way.
 
-## Score Docling or Granite Docling output
+### Score Docling or Granite Docling output
 
 DocLang records positions on a grid rather than in pixels, so give it the
 page image's size in pixels, `(width, height)`:
@@ -82,34 +82,82 @@ print(len(sections.reading_order), "sections")
 5 sections
 ```
 
-## Ground truth without SSUs
+## Where the SSUs come from
 
-MOTe needs the ground truth's regions grouped into SSUs (see
-[Concepts](../concepts.md#ssus)). Where a file records its regions' classes
-(heading, paragraph, ...) but no grouping, `tag_ssus` infers one: it joins a
-region to the one before it when both have the same class and it sits
-directly below.
+MOTe works best when the ground truth's regions are grouped into SSUs (see
+[Concepts](../concepts.md#where-ssus-come-from)). There are three ways to
+get them, and the choice changes the score.
+
+**1. From the file.** Files written by mote_error's writers store each
+region's SSU, and the readers read them back. `to_ground_truth()` uses
+them when they are there. The bundled ground truth has them:
+
+```python
+regions = read_alto(files["ground_truth.xml"])                      # ← your file
+print(regions.ssu_ids[:5])
+stored = regions.to_ground_truth()
+```
+
+```text
+['ssu1.page_header', 'ssu2.page_header', 'ssu3.page_header', 'ssu4.heading', 'ssu5.text']
+```
+
+**2. Inferred with `tag_ssus`.** Most files record no SSUs, but PAGE, ALTO
+and DocLang files usually record each region's class (heading, paragraph,
+...), and that is enough. `tag_ssus` joins a region to the one before it in
+reading order when both have the same class and it sits directly below;
+otherwise it starts a new SSU. It never joins across the file's own groups:
+PAGE reading-order groups, METS articles or DocLang groups. Granite's
+DocLang output has classes but no SSUs:
 
 ```python
 from mote_error import tag_ssus
 
-regions = read_doclang(files["granite_docling.dclg"], image_size=(2479, 3508))  # ← your file
-ssus = tag_ssus(regions)
-gt = regions.to_ground_truth(ssus)
-print(len(regions), "regions in", len(set(ssus)), "SSUs")
+granite = read_doclang(files["granite_docling.dclg"], image_size=(2479, 3508))  # ← your file
+ssus = tag_ssus(granite)
+print(len(granite), "regions in", len(set(ssus)), "SSUs")
+inferred = granite.to_ground_truth(ssus)
 ```
 
 ```text
 65 regions in 13 SSUs
 ```
 
-If the file records no classes either, `tag_ssus` stops with an error
-rather than guess: pass your own grouping to `to_ground_truth`, or
-`to_ground_truth("per_region")` to make each region its own SSU.
+The ids are plain strings, so you can check or correct them before
+scoring. If a file records no classes, `tag_ssus` stops with an error
+rather than guess them.
 
-## Score the text
+**3. None: each region its own SSU.** `to_ground_truth("per_region")`
+groups nothing. Then any predicted box that spans two regions counts as
+Trespass, even two paragraphs of one article.
 
-The CEV needs the ground-truth text and the text your pipeline produced:
+The same Tesseract output, scored against the same ground truth with each
+choice:
+
+```python
+tesseract = read_alto(files["tesseract.xml"]).to_predictions()
+print("stored SSUs:  ", mote(stored, tesseract))
+print("tag_ssus:     ", mote(regions.to_ground_truth(tag_ssus(regions)), tesseract))
+print("one per region", mote(regions.to_ground_truth("per_region"), tesseract))
+```
+
+```text
+stored SSUs:   MOTe=0.060  (Missing=0.051  Overlap=0.007  Trespass=0.002)  Excess=0.006
+tag_ssus:      MOTe=0.060  (Missing=0.051  Overlap=0.007  Trespass=0.002)  Excess=0.006
+one per region MOTe=0.097  (Missing=0.051  Overlap=0.007  Trespass=0.039)  Excess=0.006
+```
+
+The stored SSUs and `tag_ssus` agree, as the stored ones were made by
+`tag_ssus`. With one SSU per region, Trespass is nearly twenty times as
+high: Tesseract's paragraphs often span two of the ground truth's blocks,
+which is not an error. Missing and Overlap do not depend on the SSUs.
+
+## Calculate the Character Error Vector (CEV)
+
+For the full breakdown, the CEV needs the ground-truth characters'
+positions and the OCR of the ground-truth regions. Without either, it still
+gives a bag-of-characters score for the whole page, `d_total`, from the
+ground-truth text and the text your pipeline produced:
 
 ```python
 from mote_error import cev
@@ -124,7 +172,61 @@ SpACER  d_total=0.016
 ```
 
 To separate the OCR's error from the layout's, see
-[One page, three parses](one-page-three-parses.md#text-the-cev).
+[Comparing models](comparing-models.md#text-the-cev).
+
+## Check a digitisation run without ground truth
+
+Most pages of a large digitisation programme have no ground truth.
+`page_coverage` still says how much of each page the parse covers, and how
+much overlap there is:
+
+```python
+from mote_error import load_spiritualist_example, page_coverage
+
+example = load_spiritualist_example()
+parses = {
+    "Granite Docling": example.predictions["granite_docling"].to_predictions(),
+    "Tesseract": example.predictions["tesseract"].to_predictions(),
+    "Synthetic": example.synthetic,
+}
+for name, preds in parses.items():
+    print(name, page_coverage(preds, image_size=example.regions.image_size))
+```
+
+```text
+Granite Docling Coverage=0.722  Overlap=0.001
+Tesseract Coverage=0.703  Overlap=0.005
+Synthetic Coverage=0.754  Overlap=0.054
+```
+
+Coverage never reaches 1, as margins and gutters hold no text, so compare
+it between pages of the same kind rather than read it on its own. Here
+the flawed synthetic parse even covers the most, because it has boxes in
+the margins. Overlap is the clearer warning: a good parse has almost none.
+
+Over a whole run, score every page and look at the ones that stand out.
+From the [command line](../command-line.md):
+
+```sh
+mote-error coverage alto_folder --out coverage.csv
+```
+
+or in Python:
+
+```py
+from pathlib import Path
+import pandas as pd
+from mote_error import page_coverage, read_alto
+
+rows = []
+for path in sorted(Path("alto").glob("*.xml")):                     # ← your folder
+    regions = read_alto(path)
+    rows.append({"page": path.stem, **page_coverage(regions.to_predictions(), regions.image_size).as_dict()})
+scores = pd.DataFrame(rows)
+
+low = scores.coverage < scores.coverage.median() - 0.15             # much less covered than usual
+print(scores[low | (scores.overlap > 0.01)])
+```
 
 ## Convert between formats
 
@@ -172,7 +274,14 @@ Labels saved by YOLO (`save_txt=True`) read with
 ## Score a folder of pages
 
 Pair ground truth and predictions by file name, score each page, and save
-the scores as a spreadsheet:
+the scores as a spreadsheet. The [command line](../command-line.md) does
+this for any mix of PAGE, ALTO, METS, DocLang and CSV files:
+
+```sh
+mote-error mote ground_truth predictions --ssus infer --out mote_scores.csv
+```
+
+In Python, for more control:
 
 ```py
 from pathlib import Path

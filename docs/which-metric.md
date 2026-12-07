@@ -5,6 +5,7 @@ you have.
 
 | Your ground truth | Layout | OCR pipeline |
 |---|---|---|
+| No ground truth | `page_coverage(preds, image_size)`: coverage and overlap | |
 | Regions only (the usual case) | `mote(gt, preds)` | `cev(gt_text, ocr, ocr_on_gt=...)`: `d_ocr` and `d_total` |
 | Character positions as well | `cpe(gt_chars, preds)` | `cev(gt_chars, ocr, preds=...)`: all four components |
 

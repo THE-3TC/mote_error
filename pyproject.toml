@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mote_error"
-version = "0.3.0"
+version = "0.4.0"
 description = "MOTe error (Missing, Overlap, Trespass, and Excess) for Document Layout Analysis, and the Character Error Vector for page-level OCR"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -100,6 +100,9 @@ paddle-benchmark = [
     "requests>=2.32.4",
     "paddleocr>=2.9.0",
 ]
+
+[project.scripts]
+mote-error = "mote_error.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/THE-3TC/mote_error"

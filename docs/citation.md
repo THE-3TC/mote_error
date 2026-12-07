@@ -2,13 +2,13 @@
 
 If you use mote_error in your research, please cite the paper for the metric you used.
 
-**MOTe** — layout parsing. MOTe reframes the COTe score from this paper as an error (`MOTe = 1 − COTe`); until the MOTe preprint is on arxiv, please cite:
+**MOTe** — layout parsing:
 
 Bourne, Jonathan, Mwiza Simbeye, and Ishtar Govia. “MOTe Error: A Decomposable Framework for Evaluating Document Layout Analysis Models.” arXiv:2603.12718. Preprint, arXiv, March 13, 2026. https://doi.org/10.48550/arXiv.2603.12718.
 
 
 ```bibtex
-@misc{bourne2026cote,
+@misc{bourne2026mote,
   title         = {{MOTe} Error: A Decomposable Framework for Evaluating {Document Layout Analysis} Models},
   author        = {Bourne, Jonathan and Simbeye, Mwiza and Govia, Ishtar},
   year          = {2026},

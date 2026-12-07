@@ -22,6 +22,14 @@ decompose the error so they can.
 pip install mote_error
 ```
 
+mote_error reads PAGE, ALTO, METS/ALTO and DocLang files, and works out
+the structural units MOTe needs from the classes these files record, so
+existing ground truth from Transkribus, eScriptorium, Docling or a library's
+digitisation can be scored as it is (see
+[Where SSUs come from](concepts.md#where-ssus-come-from)). Whole folders
+of these files can be scored from the
+[command line](command-line.md), without writing any Python.
+
 Start with [Getting started](getting-started.md), which scores a real
 newspaper page bundled with the library, then see
 [Which metric?](which-metric.md) for what your ground truth allows.
@@ -29,9 +37,3 @@ newspaper page bundled with the library, then see
 For the ideas behind the metrics, there are blog posts on the
 [MOTe error](https://the-3tc.github.io/blog/mote-error/) and the
 [CEV](https://the-3tc.github.io/blog/cev-score/).
-
-!!! note "Coming from cotescore?"
-    mote_error is the successor to
-    [`cotescore`](https://pypi.org/project/cotescore/). MOTe is the COTe
-    score reframed as an error: with default weights `MOTe = 1 − COTe` and
-    `Missing = 1 − Coverage`, so earlier results convert directly.

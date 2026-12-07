@@ -118,32 +118,22 @@ def _():
     import pandas as pd
     from PIL import Image
 
-    from mote_error.adapters import (
-        boxes_to_gt_ssu_map,
-        boxes_to_pred_masks,
-        compute_canvas,
-    )
+    from mote_error import GroundTruth, Predictions, mote
+    from mote_error.core import f1, mean_iou  # the instance-matching baselines
     from mote_error.dataset import NCSEDataset
-    from mote_error.layout import f1, mean_iou, mote
-    from mote_error.types import GTBoxes
-    from mote_error.visualisation import compute_mote_masks, visualize_mote_states
 
     return (
-        GTBoxes,
+        GroundTruth,
         Image,
         NCSEDataset,
         Path,
-        boxes_to_gt_ssu_map,
-        boxes_to_pred_masks,
-        compute_canvas,
-        compute_mote_masks,
+        Predictions,
         f1,
         mean_iou,
         mote,
         np,
         pd,
         plt,
-        visualize_mote_states,
     )
 
 
@@ -266,17 +256,22 @@ def _(mo):
         r"""
     ### Using your own data
 
-    MOTe needs only two things: **ground-truth boxes in XYWH, each carrying an integer
-    `ssu_id`**, and the **image extent**. The extent is required because *excess* divides by
-    total background area.
+    MOTe needs two things: **ground-truth regions, each carrying an SSU id**, and the
+    **image size**. The size is required because *excess* divides by the background area.
 
-    There are two ways to supply them:
+    Both go into a `GroundTruth`, and the model's output into a `Predictions`:
 
-    - **Bounding-box fast path** — `GTBoxes(boxes, ssu_ids, image_width, image_height)` with
-      predictions as an `(M, 4)` array. Computed analytically, nothing is rasterised. This is
-      is used in this tutorial.
-    - **Mask path** — a 2-D `gt_ssu_map` of SSU ids plus a list of prediction masks. Needed for
-      segmentation models and for `compute_mote_masks`. see section 5.
+    ```python
+    gt = GroundTruth.from_boxes(gt_xywh, "xywh", image_size=(w, h), ssu_ids=ssu_ids)
+    preds = Predictions.from_boxes(pred_xywh, "xywh")
+    result = mote(gt, preds)
+    ```
+
+    When both sides are boxes, as here, MOTe is computed exactly, with nothing rasterised.
+    Polygons and masks (`from_polygons`, `from_masks`) work the same way and are drawn onto a
+    canvas. There are converters for Ultralytics, COCO and HuggingFace output, and readers for
+    PAGE, ALTO, METS and DocLang files, which can also infer the SSUs (`tag_ssus`): see the
+    [recipes](https://mote.the3tc.ai/examples/recipes/).
 
     All the loaders in `mote_error.dataset` return the same annotation structure:
 
@@ -287,16 +282,20 @@ def _(mo):
     with each sample being `{"image_path", "annotations", "filename"}`. Adding a new dataset
     requires just creating a loader that emits those dicts. The `ssu_id` is the only 
     genuinely dataset-specific work although this can be automated if your data has a 
-    hierarchical structure, or ignored and each region provided its own SSU id (try the no ssu example).
+    hierarchical structure, or each region can be its own SSU (`ssu_ids="per_region"`).
 
-    Three things fail silently if you get them wrong:
+    Two things to get right:
 
-    1. **`0` is reserved for background**, so SSU ids must start at 1.
-    2. **Box coordinates must be in the same frame as the extent you pass.** NCSE needs
+    1. **SSU ids are positive integers.** Labels such as `"article_3"` raise an error that
+       says how to map them (`pd.factorize(labels)[0] + 1`).
+    2. **Ground-truth boxes must be in the frame of the `image_size` you pass.** NCSE needs
        rescaling because its CSV was recorded at a different resolution than the PNGs; the
-       loader does this automatically when the CSV carries `image_width`.
-    3. **Overlapping ground-truth boxes resolve first-write-wins**, and `GTBoxes` breaks ties by
-       array order to match, so the order of your ground-truth boxes is meaningful.
+       loader does this automatically when the CSV carries `image_width`. Predictions made
+       on a different-sized image can say so with `Predictions.from_boxes(..., image_size=)`,
+       and are rescaled to the ground truth.
+
+    Where ground-truth boxes overlap, the first box in the array wins the shared pixels, so
+    their order matters.
 
     """
     )
@@ -371,14 +370,13 @@ def _(mo):
 
     We run one inference pass per model and score each page as we go.
 
-    Ground truth is available as boxes, so we use MOTe's **analytic bounding-box fast path**:
-    wrap the GT in a `GTBoxes` (which also carries the image extent, because *excess* needs a
-    background-area denominator) and pass predictions as an `(M, 4)` XYWH array. This avoids
-    rasterising anything.
+    Ground truth and predictions are both boxes, so MOTe is computed exactly, without
+    rasterising anything. `result.as_dict()` gives the five scores as a dict, ready for a
+    DataFrame row.
 
     ```python
-    gt = GTBoxes(boxes=gt_xywh, ssu_ids=ssu_ids, image_width=w, image_height=h)
-    error, M, O, T, E = mote(gt, pred_xywh)
+    gt = GroundTruth.from_boxes(gt_xywh, "xywh", image_size=(w, h), ssu_ids=ssu_ids)
+    result = mote(gt, Predictions.from_boxes(pred_xywh, "xywh"))
     ```
 
     `f1` and `mean_iou` take the annotation dicts directly and give us the instance-matching
@@ -390,35 +388,29 @@ def _(mo):
 
 
 @app.cell
-def _(GTBoxes, Image, f1, mean_iou, mote, np):
-    def score_page(sample, predictions):
-        """Score one page. Returns (metrics_dict, image_width, image_height)."""
+def _(GroundTruth, Image, Predictions, f1, mean_iou, mote, np):
+    def xywh(dicts):
+        return np.array([[d["x"], d["y"], d["width"], d["height"]] for d in dicts], dtype=float).reshape(-1, 4)
+
+    def page_inputs(sample, predictions):
+        """The page's GroundTruth and Predictions, and its image size."""
         with Image.open(sample["image_path"]) as _im:
             w, h = _im.size
-
         anns = sample["annotations"]
-        gt = GTBoxes(
-            boxes=np.array(
-                [[a["x"], a["y"], a["width"], a["height"]] for a in anns], dtype=float
-            ).reshape(-1, 4),
-            ssu_ids=np.array([int(a["ssu_id"]) for a in anns], dtype=int),
-            image_width=w,
-            image_height=h,
+        gt = GroundTruth.from_boxes(
+            xywh(anns), "xywh", image_size=(w, h), ssu_ids=[int(a["ssu_id"]) for a in anns]
         )
-        pred_xywh = np.array(
-            [[p["x"], p["y"], p["width"], p["height"]] for p in predictions], dtype=float
-        ).reshape(-1, 4)
+        return gt, Predictions.from_boxes(xywh(predictions), "xywh"), w, h
 
-        error, miss, ov, tr, ex = mote(gt, pred_xywh)
+    def score_page(sample, predictions):
+        """Score one page. Returns (metrics_dict, image_width, image_height)."""
+        anns = sample["annotations"]
+        gt, preds, w, h = page_inputs(sample, predictions)
 
         return (
             {
                 "filename": sample["filename"],
-                "mote": error,
-                "missing": miss,
-                "overlap": ov,
-                "trespass": tr,
-                "excess": ex,
+                **mote(gt, preds).as_dict(),  # mote, missing, overlap, trespass, excess
                 "mean_iou": mean_iou(predictions, anns),
                 "f1_50": f1(predictions, anns),
                 "n_gt_boxes": len(anns),
@@ -429,7 +421,7 @@ def _(GTBoxes, Image, f1, mean_iou, mote, np):
             h,
         )
 
-    return (score_page,)
+    return page_inputs, score_page
 
 
 @app.cell
@@ -601,43 +593,24 @@ def _(mo):
     | grey | missing | GT pixels no prediction reached |
     | blue | excess | prediction landed on background |
 
-    Masks are computed on a canvas capped at 2000px on the long side, so the image is resized to
-    match before drawing. Colours are fixed in `MOTE_COLORS`, so figures are directly comparable
-    across models. Output goes to one folder per model.
+    `result.plot(image)` draws the states on a canvas capped at 2000px on the long side, and
+    resizes the image to match. Colours are fixed, so figures are directly comparable across
+    models. Output goes to one folder per model.
     """
     )
     return
 
 
 @app.cell
-def _(
-    FIG_DIR,
-    Image,
-    Path,
-    boxes_to_gt_ssu_map,
-    boxes_to_pred_masks,
-    compute_canvas,
-    compute_mote_masks,
-    np,
-    plt,
-    visualize_mote_states,
-):
+def _(FIG_DIR, Image, Path, mote, np, page_inputs, plt):
     def render_page(sample, predictions, title, out_path=None):
         """Render the MOTe pixel-state overlay for one page."""
+        gt, preds, _, _ = page_inputs(sample, predictions)
         with Image.open(sample["image_path"]) as _im:
-            img = _im.convert("RGB")
-            w, h = img.size
-
-        canvas_w, canvas_h = compute_canvas(w, h, 2000)
-        gt_map = boxes_to_gt_ssu_map(sample["annotations"], w, h, canvas_w, canvas_h)
-        pred_masks = boxes_to_pred_masks(predictions, w, h, canvas_w, canvas_h)
-        masks = compute_mote_masks(gt_map, pred_masks)
-
-        # _draw_overlays does not resize: the image must match the mask canvas.
-        img_arr = np.array(img.resize((canvas_w, canvas_h)))
+            img = np.array(_im.convert("RGB"))
 
         fig, ax = plt.subplots(figsize=(9, 12))
-        patches = visualize_mote_states(img_arr, masks, ax=ax, show_missing=True)
+        patches = mote(gt, preds).plot(img, ax=ax)  # the image is resized to the canvas
         ax.legend(handles=patches, loc="upper right", fontsize=9, framealpha=0.9)
         ax.set_title(title)
         ax.axis("off")
@@ -754,9 +727,9 @@ def _(mo):
 
     ## The papers
 
-    COTe and the SSU framework are described in full here:
+    MOTe and the SSU framework are described in full here:
 
-    - **COTe** — Bourne, Simbeye and Govia, *The COTe Score: A Decomposable Framework for
+    - **MOTe** — Bourne, Simbeye and Govia, *MOTe Error: A Decomposable Framework for
       Evaluating Document Layout Analysis Models*. [https://arxiv.org/abs/2603.12718](https://arxiv.org/abs/2603.12718)
 
     The companion metric for the OCR stage, used in Tutorial 2:
