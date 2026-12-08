@@ -13,7 +13,7 @@ Each takes one page. Results have `.as_dict()`, so a dataset is
 `pd.DataFrame([mote(g, p).as_dict() for g, p in pages])`.
 
 - **MOTe** needs only regions, grouped into structural semantic units
-  (SSUs). The file readers fill SSUs where the file records them, and
+  (SSUs). It replaces F1 for layout: see [Why MOTe, not F1?](why-mote.md). The file readers fill SSUs where the file records them, and
   `tag_ssus` infers them otherwise.
 - **CEV** on text needs the page's ground-truth text. Its `d_total` covers
   the whole pipeline; with `ocr_on_gt`, `d_ocr` isolates the OCR stage.

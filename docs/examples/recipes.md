@@ -253,6 +253,64 @@ print(len(read_page_xml("page15.page.xml")), "regions written as PAGE")
 The writers keep each region's class, its SSU and the reading order, and
 `write_doclang` writes DocLang.
 
+## Save your results as PAGE, ALTO or DocLang
+
+OCR and layout results often end up in a pandas DataFrame, one row per
+region. `TextRegions.pages_from_dataframe` turns it into pages, which the
+writers save in the standard formats for others to use:
+
+```python
+from pathlib import Path
+
+from mote_error import TextRegions, read_doclang, write_alto, write_doclang, write_page_xml
+
+# A stand-in for your results: the bundled page as a DataFrame, one row per region
+df = read_alto(files["ground_truth.xml"]).to_dataframe(filename="spiritualist_p15.jpg")  # ← your frame
+
+pages = TextRegions.pages_from_dataframe(df)
+Path("page").mkdir(exist_ok=True)
+Path("alto").mkdir(exist_ok=True)
+for name, page in pages.items():                                    # name: the image's file name
+    write_page_xml(page, f"page/{Path(name).stem}.xml", image_filename=name)
+    write_alto(page, f"alto/{Path(name).stem}.xml", image_filename=name)
+write_doclang(list(pages.values()), "results.dclx", elements={"list": "text"})   # all pages in one archive
+
+print(sorted(set(read_doclang("results.dclx").labels)))
+```
+
+```text
+['heading', 'list', 'page_header', 'text']
+```
+
+The frame needs each region's box (`x`, `y`, `width`, `height`, or
+`polygon_points`) and the page size (`image_width`, `image_height`); the
+other columns, such as `text`, `class` and `ssu_id`, are optional. See
+[`TextRegions.from_dataframe`](../reference/inputs.md) for the full list.
+
+Class names are never guessed, so two things are yours to state:
+
+- **Which regions are not text.** Images, figures and other non-text
+  regions are part of the layout. Give the frame an `is_text` column, or
+  name their classes: `pages_from_dataframe(df, non_text_classes={"Photo",
+  "Diagram"})`. Without either, every region is text.
+- **What your classes are in DocLang.** DocLang has its own element
+  names, so `write_doclang` takes `elements={your class: DocLang
+  element}`. The elements are `text`, `heading`, `page_header`,
+  `page_footer`, `footnote`, `formula`, `code`, `picture`, `chart` and
+  `table`. A class that is already one of these needs no mapping, as with
+  `heading`, `page_header` and `text` above; `list` is not, so it is
+  mapped to `text`. Any class left unmapped is written as `<text>` (or
+  `<picture>` if it is not text), with a warning naming it. Your class is
+  kept as the element's `<label>`, so reading the file back gives your
+  classes, not DocLang's: `list` above comes back as `list`.
+
+PAGE and ALTO take any class names. PAGE escapes characters its
+attributes reserve, so any name reads back unchanged.
+
+The writers are a convenience for sharing results, not full converters:
+DocLang keeps boxes only, ALTO lines carry no positions of their own, and
+tables are saved as their text. For more, use the format's own tools.
+
 ## Score YOLO output
 
 With [Ultralytics](https://docs.ultralytics.com) (YOLO, RT-DETR,

@@ -399,6 +399,35 @@ class ClassMOTeResult:
     Matrices are indexed [k, l] where k is the prediction class index and
     l is the ground-truth class index. Missing has no prediction class, so
     ``missing_share`` and ``missing_rate`` are indexed by GT class l.
+
+    Attributes:
+        classes: The class labels, in the order of the rows, columns and
+            vector entries.
+        coverage_matrix: K×K. Of the class-k prediction area on ground
+            truth, the share that lands on class-l ground truth. Rows sum
+            to 1; background is left out.
+        overlap_matrix: K×K. Of the class-k predictions' area on ground
+            truth that another prediction also covers, the share on class-l
+            ground truth. Asymmetric.
+        trespass_matrix: K×K. Of the class-k predictions' trespass, the
+            share on class-l ground truth. The diagonal is trespass on other
+            SSUs of the same class.
+        coverage_share: Each predicted class's share of the page's coverage.
+        overlap_share: Each predicted class's share of the page's Overlap.
+        trespass_share: Each predicted class's share of the page's Trespass.
+        missing_share: Each ground-truth class's share of the area no
+            prediction covers.
+        missing_rate: Each ground-truth class's own Missing: its uncovered
+            area over its area.
+        coverage_precision: Class k's predicted area on class-k ground
+            truth, over its predicted area (background included).
+        coverage_recall: Class k's predicted area on class-k ground truth,
+            over the class's ground-truth area.
+        coverage_f1: The harmonic mean of the two: the Dice score of the
+            class's predicted and true areas.
+        micro_precision: Coverage precision pooled over all classes.
+        micro_recall: Coverage recall pooled over all classes.
+        micro_f1: The harmonic mean of the two.
     """
 
     classes: List[Label]

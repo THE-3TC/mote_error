@@ -118,7 +118,9 @@ in as CSV. The CSV needs one row per region, with these columns:
 | `x`, `y`, `width`, `height` | yes | the region's box in pixels |
 | `filename` | for several pages | the page the row belongs to, e.g. `p15.jpg` |
 | `image_width`, `image_height` | if the ground truth is also CSV, or for `coverage` | the page size in pixels |
-| `class`, `text`, `ssu_id` | no | as in [`TextRegions.from_dataframe`](reference/readers.md) |
+| `class`, `text`, `ssu_id` | no | as in [`TextRegions.from_dataframe`](reference/inputs.md) |
+| `is_text` | no | `False` for images, figures and other non-text regions; without it every region is text |
+| `is_table` | no | `True` for tables, whose `text` is the table as CSV |
 
 A `polygon_points` column (`"x,y x,y ..."`) can replace the box. When
 the predictions are CSV and the ground truth is not, the boxes are taken

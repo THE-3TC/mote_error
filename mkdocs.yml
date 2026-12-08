@@ -63,6 +63,8 @@ nav:
   - Getting started: getting-started.md
   - Concepts: concepts.md
   - Which metric?: which-metric.md
+  - Why MOTe, not F1?: why-mote.md
+  - Class-level MOTe: class-mote.md
   - Command line: command-line.md
   - Examples:
       - Comparing models: examples/comparing-models.md

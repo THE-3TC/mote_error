@@ -64,6 +64,28 @@ The CEV comes in two forms, computed together:
 - **CDD**, a distance between character distributions, built on the
   Jensen–Shannon distance (`result.cdd`).
 
+## Regions: text, non-text and tables
+
+Every reader gives the page's regions with their class and text. Two
+kinds of region are treated specially:
+
+- **Non-text regions** (images, figures, charts) are part of the layout,
+  so they are read by default and MOTe scores them. Each is its own SSU.
+  `page.is_text` tells them apart; `text_only=True` leaves them out.
+  Separators and noise are not read: they are not content.
+- **A table is one region and one SSU**, not a collection of cells. Its
+  box is the table's, and its text is the table as CSV, so the CEV
+  compares the cells' text. `page.is_table` marks tables. The readers use
+  the file's cell structure (PAGE table cells, DocLang's table markup)
+  only to lay out the CSV; for the structure itself, use the format's own
+  tools.
+
+Classes come only from the file, or from you: mote_error never guesses
+what a class name means.
+
+See [Why MOTe, not F1?](why-mote.md) for how MOTe and F1 compare on the
+same predictions.
+
 ## SSUs
 
 A **structural semantic unit** (SSU) is a stretch of the page that belongs
@@ -84,8 +106,8 @@ Few files record SSUs, but you rarely need to make them by hand:
 `tag_ssus` joins a region to the one before it in reading order when both
 have the same class and it sits directly below. It never joins across the
 groups a file records: PAGE reading-order groups, METS articles, DocLang
-groups. It never guesses a class: a file with none gets an error, not a
-guess.
+groups. Non-text regions and tables are always their own SSU. It never
+guesses a class: a file with none gets an error, not a guess.
 
 The choice matters. With one SSU per region, a box that covers two
 paragraphs of the same article counts as Trespass, which is rarely what
